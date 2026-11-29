@@ -1,0 +1,16 @@
+services:
+  taoke-bank:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-docker.m.daocloud.io/library/python:3.11-slim}
+    container_name: taoke-bank
+    restart: unless-stopped
+    ports:
+      - "${BANK_BIND:-0.0.0.0:8799}:8799"
+    environment:
+      BANK_DB: /data/bank.db
+      BANK_PORT: 8799
+      BANK_TOKEN: ${BANK_TOKEN:-}
+    volumes:
+      - ./data:/data

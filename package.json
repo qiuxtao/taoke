@@ -1,0 +1,16 @@
+{
+  "name": "taoke",
+  "version": "1.2.0",
+  "description": "桃课 · 华为 shixizhi 全自动极速刷课助手",
+  "main": "taoke.user.js",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.mjs"
+  },
+  "keywords": ["userscript", "shixizhi", "huawei", "tampermonkey"],
+  "author": "qiuxtao",
+  "license": "MIT",
+  "devDependencies": {
+    "jsdom": "^26.0.0"
+  }
+}
