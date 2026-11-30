@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         桃课
 // @namespace    https://github.com/qiuxtao/taoke
-// @version      1.3.0
+// @version      1.3.1
 // @description  华为实习之全自动刷课助手：视频秒过(直跳结尾/静音/倍速)+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验(单选/多选/判断/填空全自动 AI答题 GPT5.5/DeepSeek 可切,题库优先+AI兜底)+自动下一讲。
 // @author       qiuxtao
 // @match        https://talent.shixizhi.huawei.com/*
@@ -34,8 +34,12 @@
   function saveCfg() { GM_setValue(K, JSON.stringify(CFG)); }
   let CFG = loadCfg();
   const KNOWN_K = 'taoke_known_v1';
+  const SYNC_K = 'taoke_synced_v1';
+  const HARVEST_K = 'taoke_exam_harvested_v1';
   let BANK = {}; try { BANK = JSON.parse(getStoredRaw('taoke_bank', '{}')); } catch (e) { BANK = {}; }
   let KNOWN_BANK = {}; try { KNOWN_BANK = JSON.parse(getStoredRaw(KNOWN_K, '{}')) || {}; } catch (e) { KNOWN_BANK = {}; }
+  let SYNCED_BANK = {}; try { SYNCED_BANK = JSON.parse(getStoredRaw(SYNC_K, '{}')) || {}; } catch (e) { SYNCED_BANK = {}; }
+  let HARVESTED_EXAMS = {}; try { HARVESTED_EXAMS = JSON.parse(getStoredRaw(HARVEST_K, '{}')) || {}; } catch (e) { HARVESTED_EXAMS = {}; }
   const BATCH_K = 'taoke_batch_v1';
   const BATCH_TTL_MS = 15 * 60 * 1000;
   function loadBatch() {
@@ -244,57 +248,275 @@
     if (tok) { h.Authorization = 'Bearer ' + tok; h['X-Bank-Token'] = tok; }
     return h;
   }
-  function knownGet(sk) {
-    const mem = STATE.correctByStem && STATE.correctByStem[sk];
-    if (mem && mem.length) return mem;
-    const saved = KNOWN_BANK && KNOWN_BANK[sk];
-    const texts = Array.isArray(saved) ? saved : (saved && Array.isArray(saved.texts) ? saved.texts : null);
-    return (texts && texts.length) ? texts : null;
+  function normalizeQType(qt) {
+    const t = ('' + (qt || '')).trim();
+    if (/多选/.test(t)) return '多选题';
+    if (/单选/.test(t)) return '单选题';
+    if (/判断/.test(t)) return '判断题';
+    if (/填空/.test(t)) return '填空题';
+    return t;
   }
-  function knownSet(stem, qtype, texts) {
-    const sk = normStem(stem || '');
-    const clean = (texts || []).map((t) => ('' + t).trim()).filter(Boolean);
-    if (!sk || !clean.length) return;
-    STATE.correctByStem = STATE.correctByStem || {};
-    STATE.correctByStem[sk] = clean;
+  function cleanQuestionStem(raw) {
+    let s = ('' + (raw || ''))
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;|&gt;|&amp;/gi, (m) => ({ '&lt;': '<', '&gt;': '>', '&amp;': '&' }[m.toLowerCase()] || ' '))
+      .replace(/尝试键盘方向键[，,]?\s*切换上下题吧/g, ' ')
+      .replace(/(?:恭喜您[，,]?\s*答对了[!！]?|太遗憾[，,]?\s*答错了[!！]?|我的得分[：:]\s*\d+(?:\.\d+)?\s*分?|正确答案[：:][\s\S]*|答案解析[：:][\s\S]*)/g, ' ')
+      .replace(/返回|随堂测验|结课测试|[\(（]\s*(?:单选题|多选题|判断题|填空题)\s*[\)）]|单选题|多选题|判断题|填空题|已答[:：]?\s*\d+\s*\/\s*\d+|剩余时间[：:]\s*[\d:：]+|满分[：:]\s*\d+(?:\.\d+)?\s*分|及格[：:]\s*\d+(?:\.\d+)?\s*分|交卷|下一题|上一题|上一讲|下一讲|存疑|收藏|标记|第\s*\d+\s*\/\s*\d+\s*题|[A-Z][\.、．](?=\s)|请输入答案/g, ' ')
+      .replace(/[<>＜＞]/g, ' ');
+    // 循环剥除开头随机题号("12、"/"1.")与孤立前导标点("、"),保留 802.11 / 192.168.1.1 等数字正文
+    return s.replace(/\s+/g, ' ').trim().replace(/^\s*(?:\d{1,3}\s*(?:[、．]|\.(?!\d))\s*|[、．,，]+\s*)+/, '').slice(0, 600);
+  }
+  function cleanAnswerTexts(texts) {
+    return (texts || []).map((t) => ('' + (t == null ? '' : t)).trim().slice(0, 500)).filter(Boolean);
+  }
+  function answerTextsSig(texts, qtype) {
+    const parts = cleanAnswerTexts(texts).map((t) => normStem(t)).filter(Boolean);
+    if (!parts.length) return '';
+    if (/填空/.test(qtype || '')) return parts.join('|');
+    return [...new Set(parts)].sort().join('|');
+  }
+  function pruneAndSaveMap(mapObj, storageKey, maxSize = 3000) {
     try {
-      const prev = KNOWN_BANK[sk];
-      const prevTexts = Array.isArray(prev) ? prev : (prev && prev.texts);
-      if (JSON.stringify(prevTexts || []) === JSON.stringify(clean)) return;
-      KNOWN_BANK[sk] = { stem: ('' + stem).slice(0, 600), qtype: qtype || '', texts: clean.map((t) => t.slice(0, 500)), ts: Date.now() };
-      const keys = Object.keys(KNOWN_BANK);
-      if (keys.length > 3000) {
-        keys.sort((a, b) => ((KNOWN_BANK[a] && KNOWN_BANK[a].ts) || 0) - ((KNOWN_BANK[b] && KNOWN_BANK[b].ts) || 0));
-        keys.slice(0, keys.length - 3000).forEach((k) => { delete KNOWN_BANK[k]; });
+      const keys = Object.keys(mapObj);
+      if (keys.length > maxSize) {
+        keys.sort((a, b) => ((mapObj[a] && mapObj[a].ts) || (typeof mapObj[a] === 'number' ? mapObj[a] : 0)) - ((mapObj[b] && mapObj[b].ts) || (typeof mapObj[b] === 'number' ? mapObj[b] : 0)));
+        keys.slice(0, keys.length - maxSize).forEach((k) => { delete mapObj[k]; });
       }
-      GM_setValue(KNOWN_K, JSON.stringify(KNOWN_BANK));
+      GM_setValue(storageKey, JSON.stringify(mapObj));
     } catch (e) {}
   }
-  function bankRemoteSearch(stem, type) { // 模糊搜索私有云题库,返回【正确选项内容数组】;4s 超时,未配地址或失败返回 null
+  function unpackKnownEntry(entry) {
+    if (!entry) return [];
+    if (Array.isArray(entry)) {
+      const clean = cleanAnswerTexts(entry);
+      return clean.length ? [{ qtype: '', texts: clean, sig: answerTextsSig(clean, ''), ts: 0 }] : [];
+    }
+    if (Array.isArray(entry.candidates)) {
+      return entry.candidates.map((c) => {
+        const clean = cleanAnswerTexts(c && c.texts);
+        if (!clean.length) return null;
+        const qt = normalizeQType((c && c.qtype) || entry.qtype || '');
+        return { qtype: qt, texts: clean, sig: (c && c.sig) || answerTextsSig(clean, qt), ts: (c && c.ts) || entry.ts || 0 };
+      }).filter(Boolean);
+    }
+    if (Array.isArray(entry.texts)) {
+      const clean = cleanAnswerTexts(entry.texts);
+      if (!clean.length) return [];
+      const qt = normalizeQType(entry.qtype || '');
+      return [{ qtype: qt, texts: clean, sig: answerTextsSig(clean, qt), ts: entry.ts || 0 }];
+    }
+    return [];
+  }
+  function knownGetCandidates(sk, qtype) {
+    const key = normStem(sk) || ('' + (sk || ''));
+    const out = [];
+    const seen = new Set();
+    const pushAll = (entry) => {
+      unpackKnownEntry(entry).forEach((c) => {
+        const ck = c.qtype + '|' + c.sig;
+        if (!c.sig || seen.has(ck)) return;
+        seen.add(ck);
+        out.push(c);
+      });
+    };
+    pushAll(STATE.correctByStem && STATE.correctByStem[key]);
+    pushAll(KNOWN_BANK && KNOWN_BANK[key]);
+    const qt = normalizeQType(qtype);
+    if (qt && out.length > 1) {
+      out.sort((a, b) => (b.qtype === qt ? 1 : 0) - (a.qtype === qt ? 1 : 0));
+    }
+    return out;
+  }
+  function knownGet(sk) {
+    const cands = knownGetCandidates(sk);
+    return cands.length ? cands[0].texts : null;
+  }
+  function knownSet(stem, qtype, texts) {
+    const cleanStem = cleanQuestionStem(stem) || ('' + (stem || '')).trim();
+    const sk = normStem(cleanStem);
+    const clean = cleanAnswerTexts(texts);
+    if (!sk || !clean.length) return false;
+    const qt = normalizeQType(qtype);
+    const sig = answerTextsSig(clean, qt);
+    if (!sig) return false;
+    const now = Date.now();
+    STATE.correctByStem = STATE.correctByStem || {};
+    const memCands = unpackKnownEntry(STATE.correctByStem[sk]);
+    const diskCands = unpackKnownEntry(KNOWN_BANK && KNOWN_BANK[sk]);
+    const merged = [];
+    const seen = new Set();
+    const addCand = (c) => {
+      const k = (c.qtype || '') + '|' + c.sig;
+      if (seen.has(k)) return;
+      seen.add(k);
+      merged.push(c);
+    };
+    diskCands.forEach(addCand);
+    memCands.forEach(addCand);
+    const exactHit = merged.find((c) => c.sig === sig && (!qt || !c.qtype || c.qtype === qt));
+    if (exactHit) {
+      let needUpgrade = false;
+      if (qt && !exactHit.qtype) { exactHit.qtype = qt; needUpgrade = true; }
+      STATE.correctByStem[sk] = { texts: clean, candidates: merged.slice(-6) };
+      if (!needUpgrade && KNOWN_BANK[sk] && !Array.isArray(KNOWN_BANK[sk])) return false;
+      KNOWN_BANK[sk] = { stem: cleanStem.slice(0, 600), qtype: qt || exactHit.qtype || '', texts: exactHit.texts, candidates: merged.slice(-6), ts: exactHit.ts || now };
+      pruneAndSaveMap(KNOWN_BANK, KNOWN_K, 3000);
+      return needUpgrade;
+    }
+    const nextCands = [...merged, { qtype: qt, texts: clean, sig, ts: now }].slice(-6);
+    STATE.correctByStem[sk] = { texts: clean, candidates: nextCands };
+    KNOWN_BANK[sk] = { stem: cleanStem.slice(0, 600), qtype: qt || (nextCands[0] && nextCands[0].qtype) || '', texts: clean, candidates: nextCands, ts: now };
+    pruneAndSaveMap(KNOWN_BANK, KNOWN_K, 3000);
+    return true;
+  }
+  function repairKnownBankStems() {
+    if (!KNOWN_BANK || typeof KNOWN_BANK !== 'object') return 0;
+    const keys = Object.keys(KNOWN_BANK);
+    if (!keys.length) return 0;
+    let changed = false;
+    let repaired = 0;
+    const nextMap = {};
+    keys.forEach((oldKey) => {
+      const entry = KNOWN_BANK[oldKey];
+      const rawStem = entry && !Array.isArray(entry) && typeof entry.stem === 'string' ? entry.stem : '';
+      const cleanedStem = rawStem ? (cleanQuestionStem(rawStem) || rawStem.trim()) : '';
+      const targetKey = cleanedStem ? (normStem(cleanedStem) || oldKey) : oldKey;
+      const cands = unpackKnownEntry(entry);
+      if (!cands.length) { changed = true; return; }
+      if (rawStem && cleanedStem !== rawStem) { changed = true; repaired++; }
+      if (targetKey !== oldKey) changed = true;
+      const prev = nextMap[targetKey];
+      const merged = [];
+      const seen = new Set();
+      const pushCand = (c) => {
+        const k = (c.qtype || '') + '|' + c.sig;
+        if (!c.sig || seen.has(k)) return;
+        seen.add(k);
+        merged.push(c);
+      };
+      unpackKnownEntry(prev).forEach(pushCand);
+      cands.forEach(pushCand);
+      if (!merged.length) return;
+      const latest = merged[merged.length - 1];
+      const prevStem = prev && !Array.isArray(prev) && prev.stem ? prev.stem : '';
+      const finalStem = (cleanedStem || prevStem || '').slice(0, 600);
+      const prevTs = prev && !Array.isArray(prev) ? (+prev.ts || 0) : 0;
+      const curTs = entry && !Array.isArray(entry) ? (+entry.ts || 0) : 0;
+      nextMap[targetKey] = {
+        stem: finalStem,
+        qtype: latest.qtype || (prev && prev.qtype) || (entry && entry.qtype) || '',
+        texts: latest.texts,
+        candidates: merged.slice(-6),
+        ts: Math.max(prevTs, curTs, latest.ts || 0),
+      };
+    });
+    if (changed) {
+      keys.forEach((k) => { delete KNOWN_BANK[k]; });
+      Object.assign(KNOWN_BANK, nextMap);
+      pruneAndSaveMap(KNOWN_BANK, KNOWN_K, 3000);
+    }
+    return repaired;
+  }
+  repairKnownBankStems();
+  function syncItemKey(base, stem, qtype, texts) {
+    const b = cleanBaseUrl(base);
+    const cleanStem = cleanQuestionStem(stem) || ('' + (stem || '')).trim();
+    const ns = normStem(cleanStem);
+    const qt = normalizeQType(qtype);
+    const sig = answerTextsSig(texts, qt);
+    if (!b || !ns || !sig) return '';
+    return `${b}|${ns}|${qt}|${sig}`;
+  }
+  function markSyncedItems(base, items) {
+    const now = Date.now();
+    let changed = false;
+    (items || []).forEach((it) => {
+      if (!it) return;
+      const k = it._syncKey || syncItemKey(base, it.stem, it.qtype, it.texts);
+      if (!k || SYNCED_BANK[k]) return;
+      SYNCED_BANK[k] = now;
+      changed = true;
+    });
+    if (changed) pruneAndSaveMap(SYNCED_BANK, SYNC_K, 3000);
+  }
+  function filterUnsyncedItems(base, items) {
+    const pending = [];
+    const seen = new Set();
+    let deduped = 0;
+    (items || []).forEach((it) => {
+      if (!it || !it.stem) return;
+      const cleanStem = cleanQuestionStem(it.stem) || ('' + it.stem).trim();
+      const qt = normalizeQType(it.qtype || '');
+      const clean = cleanAnswerTexts(it.texts);
+      if (!cleanStem || !clean.length) return;
+      const k = syncItemKey(base, cleanStem, qt, clean);
+      if (!k) return;
+      if (seen.has(k) || SYNCED_BANK[k]) { deduped++; return; }
+      seen.add(k);
+      pending.push({ stem: cleanStem.slice(0, 1000), qtype: qt, texts: clean, _syncKey: k });
+    });
+    return { pending, deduped };
+  }
+  function bankRemoteSearchAll(stem, type) { // 模糊搜索私有云题库,返回候选列表 [{texts, qtype}]
     const base = bankBase();
-    if (!base) return Promise.resolve(null);
+    const qStem = cleanQuestionStem(stem) || ('' + (stem || '')).trim();
+    if (!base || !qStem) return Promise.resolve(null);
     return new Promise((resolve) => {
       try {
         GM_xmlhttpRequest({
-          method: 'GET', url: base + '/search?q=' + encodeURIComponent((stem || '').slice(0, 400)) + (type ? '&type=' + encodeURIComponent(type) : ''),
+          method: 'GET', url: base + '/search?q=' + encodeURIComponent(qStem.slice(0, 400)) + (type ? '&type=' + encodeURIComponent(normalizeQType(type)) : ''),
           headers: bankHeaders(), timeout: 4000,
-          onload: (r) => { try { if (r.status >= 400) return resolve(null); const d = JSON.parse(r.responseText); resolve(d && Array.isArray(d.texts) && d.texts.length ? d.texts : null); } catch (e) { resolve(null); } },
+          onload: (r) => {
+            try {
+              if (r.status >= 400) return resolve(null);
+              const d = JSON.parse(r.responseText);
+              if (d && Array.isArray(d.candidates) && d.candidates.length) {
+                const list = d.candidates.map((c) => ({ texts: cleanAnswerTexts(c && c.texts), qtype: normalizeQType((c && c.qtype) || '') })).filter((c) => c.texts.length);
+                return resolve(list.length ? list : null);
+              }
+              if (d && Array.isArray(d.texts) && d.texts.length) {
+                return resolve([{ texts: cleanAnswerTexts(d.texts), qtype: normalizeQType(d.qtype || '') }]);
+              }
+              resolve(null);
+            } catch (e) { resolve(null); }
+          },
           onerror: () => resolve(null), ontimeout: () => resolve(null), onabort: () => resolve(null),
         });
       } catch (e) { resolve(null); }
     });
   }
-  function bankRemoteAddBatch(items) { // 批量同步私有云题库
+  function bankRemoteSearch(stem, type) { // 向后兼容:返回首选正确选项内容数组
+    return bankRemoteSearchAll(stem, type).then((cands) => (cands && cands[0] && cands[0].texts) || null);
+  }
+  function bankRemoteAddBatch(items) { // 批量增量同步私有云题库(客户端批内自去重 + 已同步过滤)
     const base = bankBase();
-    const list = (items || []).filter((it) => it && it.stem && it.texts && it.texts.length)
-      .map((it) => ({ stem: ('' + it.stem).slice(0, 1000), qtype: it.qtype || '', texts: it.texts.map((t) => ('' + t).slice(0, 500)) }));
-    if (!base || !list.length) return;
-    try {
-      GM_xmlhttpRequest({
-        method: 'POST', url: base + '/add', headers: bankHeaders({ 'Content-Type': 'application/json' }),
-        data: JSON.stringify({ items: list }), timeout: 6000, onload: () => {}, onerror: () => {}, ontimeout: () => {},
-      });
-    } catch (e) {}
+    if (!base) return Promise.resolve({ skipped: true, sent: 0, deduped: 0 });
+    const { pending, deduped } = filterUnsyncedItems(base, items);
+    if (!pending.length) return Promise.resolve({ skipped: true, sent: 0, deduped });
+    const payload = pending.map(({ stem, qtype, texts }) => ({ stem, qtype, texts }));
+    return new Promise((resolve) => {
+      try {
+        let settled = false;
+        const done = (res) => { if (!settled) { settled = true; resolve(res); } };
+        const guardTimer = setTimeout(() => done({ skipped: false, sent: 0, deduped, timeout: true }), 6500);
+        GM_xmlhttpRequest({
+          method: 'POST', url: base + '/add', headers: bankHeaders({ 'Content-Type': 'application/json' }),
+          data: JSON.stringify({ items: payload }), timeout: 6000,
+          onload: (r) => {
+            clearTimeout(guardTimer);
+            let ok = r && r.status >= 200 && r.status < 300;
+            try { const d = JSON.parse((r && r.responseText) || '{}'); if (d && d.ok === false) ok = false; } catch (e) {}
+            if (ok) markSyncedItems(base, pending);
+            done({ skipped: false, ok, sent: ok ? payload.length : 0, deduped });
+          },
+          onerror: () => { clearTimeout(guardTimer); done({ skipped: false, ok: false, sent: 0, deduped }); },
+          ontimeout: () => { clearTimeout(guardTimer); done({ skipped: false, ok: false, sent: 0, deduped }); },
+          onabort: () => { clearTimeout(guardTimer); done({ skipped: false, ok: false, sent: 0, deduped }); },
+        });
+      } catch (e) { resolve({ skipped: false, ok: false, sent: 0, deduped }); }
+    });
   }
   function bankTestConn(url, tok) {
     const base = cleanBaseUrl(url);
@@ -319,6 +541,115 @@
       } catch (e) { resolve({ ok: false, err: e.message }); }
     });
   }
+  function bankReqJson(method, url, headers, bodyObj, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      try {
+        let settled = false;
+        const done = (res) => { if (!settled) { settled = true; resolve(res); } };
+        const timer = setTimeout(() => done({ ok: false, status: 0, err: '请求超时' }), timeoutMs + 500);
+        GM_xmlhttpRequest({
+          method, url,
+          headers: Object.assign({}, headers || {}, bodyObj != null ? { 'Content-Type': 'application/json' } : {}),
+          data: bodyObj != null ? JSON.stringify(bodyObj) : undefined,
+          timeout: timeoutMs,
+          onload: (r) => {
+            clearTimeout(timer);
+            let data = null;
+            try { data = JSON.parse((r && r.responseText) || '{}'); } catch (e) {}
+            const ok = !!(r && r.status >= 200 && r.status < 300 && !(data && data.ok === false));
+            done({ ok, status: (r && r.status) || 0, data });
+          },
+          onerror: () => { clearTimeout(timer); done({ ok: false, status: 0, err: '网络错误' }); },
+          ontimeout: () => { clearTimeout(timer); done({ ok: false, status: 0, err: '请求超时' }); },
+          onabort: () => { clearTimeout(timer); done({ ok: false, status: 0, err: '已中止' }); },
+        });
+      } catch (e) { resolve({ ok: false, status: 0, err: e && e.message }); }
+    });
+  }
+  // 安全清理私有云数据库中的历史脏题干（前导顿号/题号/括注）与合并重复：先增/改再核验删除
+  async function bankRepairRemoteStems() {
+    const base = bankBase();
+    if (!base) return { ok: false, reason: 'no_bank_url' };
+    const hdr = bankHeaders();
+    const exp1 = await bankReqJson('GET', base + '/export', hdr, null, 12000);
+    if (!exp1.ok || !exp1.data || !Array.isArray(exp1.data.items)) {
+      return { ok: false, status: exp1.status, reason: exp1.err || 'export_failed' };
+    }
+    const items = exp1.data.items;
+    const itemKey = (it) => {
+      const cs = cleanQuestionStem(it.stem) || ('' + (it.stem || '')).trim();
+      const qt = normalizeQType(it.qtype || '');
+      const sig = answerTextsSig(it.texts, qt);
+      return cs && sig ? `${normStem(cs)}|${qt}|${sig}` : '';
+    };
+    const isDirty = (it) => {
+      const cs = cleanQuestionStem(it.stem) || ('' + (it.stem || '')).trim();
+      const qt = normalizeQType(it.qtype || '');
+      return !!(cs && (cs !== (it.stem || '') || qt !== (it.qtype || '')));
+    };
+    const dirty = items.filter(isDirty);
+    if (!dirty.length) return { ok: true, beforeTotal: items.length, afterTotal: items.length, dirty: 0, deleted: 0, readded: 0, remainingDirty: 0 };
+
+    const cleanPayloads = [];
+    const seen = new Set();
+    dirty.forEach((it) => {
+      const cs = cleanQuestionStem(it.stem) || ('' + (it.stem || '')).trim();
+      const qt = normalizeQType(it.qtype || '');
+      const cleanTexts = cleanAnswerTexts(it.texts);
+      const k = itemKey({ stem: cs, qtype: qt, texts: cleanTexts });
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      cleanPayloads.push({ stem: cs.slice(0, 1000), qtype: qt, texts: cleanTexts });
+    });
+    for (let i = 0; i < cleanPayloads.length; i += 50) {
+      const rAdd = await bankReqJson('POST', base + '/add', hdr, { items: cleanPayloads.slice(i, i + 50) }, 12000);
+      if (!rAdd.ok) return { ok: false, status: rAdd.status, reason: rAdd.err || 'add_failed' };
+    }
+
+    const exp2 = await bankReqJson('GET', base + '/export', hdr, null, 12000);
+    if (!exp2.ok || !exp2.data || !Array.isArray(exp2.data.items)) {
+      return { ok: false, status: exp2.status, reason: 'verify_export_failed' };
+    }
+    const items2 = exp2.data.items;
+    const cleanByKey = new Map();
+    items2.forEach((it) => {
+      if (!isDirty(it)) {
+        const k = itemKey(it);
+        if (k) cleanByKey.set(k, it);
+      }
+    });
+    const stillDirty = items2.filter(isDirty);
+    let deleted = 0;
+    let readded = 0;
+    for (const it of stillDirty) {
+      const cs = cleanQuestionStem(it.stem) || ('' + (it.stem || '')).trim();
+      const qt = normalizeQType(it.qtype || '');
+      const cleanTexts = cleanAnswerTexts(it.texts);
+      const k = itemKey({ stem: cs, qtype: qt, texts: cleanTexts });
+      if (!k) continue;
+      const delRes = await bankReqJson('POST', base + '/del', hdr, { id: it.id }, 8000);
+      if (!delRes.ok) return { ok: false, status: delRes.status, deleted, readded, reason: 'del_failed' };
+      deleted++;
+      if (!cleanByKey.has(k)) {
+        const addRes = await bankReqJson('POST', base + '/add', hdr, { items: [{ stem: cs.slice(0, 1000), qtype: qt, texts: cleanTexts }] }, 8000);
+        if (!addRes.ok) return { ok: false, status: addRes.status, deleted, readded, reason: 'readd_failed' };
+        readded++;
+        cleanByKey.set(k, { stem: cs, qtype: qt, texts: cleanTexts });
+      }
+    }
+    const finalRes = (deleted || readded) ? await bankReqJson('GET', base + '/export', hdr, null, 12000) : exp2;
+    const finalItems = (finalRes.ok && finalRes.data && finalRes.data.items) || [];
+    const remainingDirty = finalItems.filter(isDirty).length;
+    return {
+      ok: remainingDirty === 0,
+      beforeTotal: items.length,
+      afterTotal: finalItems.length,
+      dirty: dirty.length,
+      deleted,
+      readded,
+      remainingDirty,
+    };
+  }
   // 把"正确选项内容"在【当前题】里按内容匹配出对应字母(防选项乱序);精确归一化优先 + 高重叠子串兜底
   function lettersFromTexts(qd, texts) {
     const wantN = (texts || []).map((t) => normStem(t)).filter((s) => s.length >= 1);
@@ -330,6 +661,14 @@
       if (hit) out.push(o.letter);
     });
     return [...new Set(out)];
+  }
+  // 多候选精确匹配:多选题/多文本答案须每个答案文本均在当前选项命中，避免同题干不同选项错配
+  function matchChoiceTexts(qd, texts) {
+    const ls = lettersFromTexts(qd, texts);
+    if (!ls.length) return [];
+    const needCnt = new Set((texts || []).map((t) => normStem(t)).filter(Boolean)).size;
+    if (needCnt > 1 && ls.length < needCnt) return [];
+    return ls;
   }
   function setNote(s, kind) { STATE.note = s; STATE.noteKind = kind || ''; log(s); pushState(); }
   function clickReal(el) {
@@ -997,6 +1336,22 @@
       : !!(want && want.length > 0);
   }
 
+  // 读取游离克隆节点文本时在块级/独立标签边界保留空格，防"已答11/11"+"1、"粘连吞掉题号数字
+  function readCloneText(el) {
+    if (!el) return '';
+    try {
+      const c = el.cloneNode(true);
+      qa('div,p,li,tr,td,th,br,h1,h2,h3,h4,h5,h6,section,header,.type-name,.answered-count,.subtitle_index,.ks-title,.return-score', c).forEach((b) => {
+        if (b.tagName === 'BR') { if (b.parentNode) b.parentNode.replaceChild(document.createTextNode(' '), b); return; }
+        b.insertBefore(document.createTextNode(' '), b.firstChild);
+        b.appendChild(document.createTextNode(' '));
+      });
+      return (c.textContent || c.innerText || '').replace(/\s+/g, ' ').trim();
+    } catch (e) {
+      return (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    }
+  }
+
   function readQuestion() {
     const typeEl = q('.type-name') || findByText(/^(单选题|多选题|判断题|填空题)$/);
     let type = typeEl ? (typeEl.innerText || '').trim() : '';
@@ -1027,22 +1382,20 @@
     let full = '', strippedOpts = false;
     try {
       const boxClone = root.cloneNode(true);
-      qa('.subject-parses-wrapper, .correct-answer, [class*="correct-answer"], .subject-btns, .submit-btn, .goto-score', boxClone).forEach((n) => n.remove());
+      qa('.subject-parses-wrapper, .correct-answer, [class*="correct-answer"], .subject-btns, .submit-btn, .goto-score, .return-score, .subtitle_index', boxClone).forEach((n) => n.remove());
+      if (qa('.main-title, .subject-title', boxClone).some((n) => (n.textContent || '').trim().length >= 4)) {
+        qa('.ks-title, .quiz-head', boxClone).forEach((n) => n.remove());
+      }
       const optRemoved = boxClone.cloneNode(true);
       qa('.option-list-item, [class*="option-item"], .kltCourse-radio-wrapper, .kltCourse-checkbox-wrapper, .gap-list, #fill-blanks-label', optRemoved).forEach((n) => n.remove());
-      const cleanTxt = (optRemoved.innerText || optRemoved.textContent || '').replace(/\s+/g, ' ').trim();
+      const cleanTxt = readCloneText(optRemoved);
       if (cleanTxt.length >= 4) { full = cleanTxt; strippedOpts = true; }
-      else full = (boxClone.innerText || boxClone.textContent || '').replace(/\s+/g, ' ');
+      else full = readCloneText(boxClone);
     } catch (e) {
       full = (root.innerText || '').replace(/\s+/g, ' ');
     }
     if (!strippedOpts) options.forEach((o) => { if (o.text) full = full.split(o.text).join(' '); });
-    full = full
-      .replace(/尝试键盘方向键[，,]?\s*切换上下题吧/g, ' ')
-      .replace(/(?:恭喜您[，,]?\s*答对了[!！]?|太遗憾[，,]?\s*答错了[!！]?|我的得分[：:]\s*\d+\s*分?|正确答案[：:][\s\S]*|答案解析[：:][\s\S]*)/g, ' ')
-      .replace(/返回|随堂测验|结课测试|单选题|多选题|判断题|填空题|已答[:：]?\s*\d+\s*\/\s*\d+|剩余时间[：:]\s*[\d:：]+|满分[：:]\s*\d+\s*分|及格[：:]\s*\d+\s*分|交卷|下一题|上一题|上一讲|下一讲|存疑|收藏|标记|第\s*\d+\s*\/\s*\d+\s*题|[A-Z][\.、．](?=\s)|请输入答案/g, ' ')
-      .replace(/[<>＜＞]|&[lg]t;/g, ' ');
-    const stem = full.replace(/\s+/g, ' ').trim().replace(/^\s*\d+\s*[、．.，]\s*/, '').slice(0, 600); // 去题号前缀"50、"(每场随机,必须去掉才与库一致)
+    const stem = cleanQuestionStem(full); // 与结课 API/复盘采集共享同一题干清洗，防止同题生成不同 key
     return { type, index, total, answered, options, gapInputs, stem };
   }
   function quizSystemMsg() { return { role: 'system', content: '你是严谨的中文选择题与填空题答题助手。同一场测验里我会逐题发给你单选/多选/判断/填空题。\n- 选择/判断题:只回答正确选项的字母(如 B, ABD),不要解释和标点;\n- 填空题:直接给出填空词本身,多个空每行一个,绝对不要解释、不要引言、不要带标点废话。' }; }
@@ -1074,16 +1427,25 @@
   async function getAnswer(qd, label) {
     const sk = normStem(qd.stem);
     const isGap = /填空/.test(qd.type);
+    const gapCnt = (qd.gapInputs && qd.gapInputs.length) || 1;
     const note = (s, k) => { if (label != null) setNote(label + s, k || 'busy'); };
-    // ① 本场记忆与浏览器持久化已知正确内容库(免疫选项乱序,所有模式下均优先命中)
-    const knownTexts = knownGet(sk);
-    if (knownTexts && knownTexts.length) {
-      if (isGap) return { letters: knownTexts, src: '已知正确', isGap: true };
-      const ls = lettersFromTexts(qd, knownTexts);
-      if (ls.length) return { letters: ls, src: '已知正确', isGap: false };
-      const validSet = new Set((qd.options || []).map((o) => o.letter));
-      const letterFallback = knownTexts.map((t) => ('' + t).trim().toUpperCase()).filter((L) => validSet.has(L));
-      if (letterFallback.length) return { letters: letterFallback, src: '已知正确', isGap: false };
+    // ① 本场记忆与浏览器持久化已知正确内容库(支持多候选防同题干不同选项覆盖)
+    const knownCands = knownGetCandidates(sk, qd.type);
+    if (knownCands.length) {
+      if (isGap) {
+        const hit = knownCands.find((c) => c.texts.length === gapCnt) || knownCands[0];
+        if (hit && hit.texts.length) return { letters: hit.texts, src: '已知正确', isGap: true };
+      } else {
+        for (const c of knownCands) {
+          const ls = matchChoiceTexts(qd, c.texts);
+          if (ls.length) return { letters: ls, src: '已知正确', isGap: false };
+        }
+        const validSet = new Set((qd.options || []).map((o) => o.letter));
+        for (const c of knownCands) {
+          const lf = c.texts.map((t) => ('' + t).trim().toUpperCase()).filter((L) => validSet.has(L));
+          if (lf.length) return { letters: lf, src: '已知正确', isGap: false };
+        }
+      }
     }
     // ② 本地手工字母库 + ③ 私有云题库优先查库
     if (CFG.answerSource !== 'ai') {
@@ -1091,11 +1453,25 @@
       if (bank && bank.length) return { letters: bank, src: '本地题库', isGap };
       if (bankBase()) {
         note('题库搜索中…');
-        const texts = await bankRemoteSearch(qd.stem, qd.type);
-        if (texts && texts.length) {
-          if (isGap) { knownSet(qd.stem, qd.type, texts); return { letters: texts, src: '云题库', isGap: true }; }
-          const ls = lettersFromTexts(qd, texts);
-          if (ls.length) { knownSet(qd.stem, qd.type, texts); return { letters: ls, src: '云题库', isGap: false }; }
+        const remoteCands = await bankRemoteSearchAll(qd.stem, qd.type);
+        if (remoteCands && remoteCands.length) {
+          if (isGap) {
+            const hit = remoteCands.find((c) => c.texts.length === gapCnt) || remoteCands[0];
+            if (hit && hit.texts.length) {
+              knownSet(qd.stem, qd.type, hit.texts);
+              markSyncedItems(bankBase(), [{ stem: qd.stem, qtype: qd.type, texts: hit.texts }]);
+              return { letters: hit.texts, src: '云题库', isGap: true };
+            }
+          } else {
+            for (const c of remoteCands) {
+              const ls = matchChoiceTexts(qd, c.texts);
+              if (ls.length) {
+                knownSet(qd.stem, qd.type, c.texts);
+                markSyncedItems(bankBase(), [{ stem: qd.stem, qtype: qd.type, texts: c.texts }]);
+                return { letters: ls, src: '云题库', isGap: false };
+              }
+            }
+          }
         }
       }
       if (CFG.answerSource === 'bank') return { letters: [], src: '题库未命中', isGap };
@@ -1875,8 +2251,159 @@
       await examSubmit(fin.a >= fin.t ? '全部作答完成' : '尽力作答');
       STATE.examStartMs = 0; STATE.examTotalSec = 0; // 交完清计时基准
       reportExamSrc(); // 本场来源汇总:题库命中 X / AI 解 Y(题库优先验证 + 统计 AI 解题数)
+      await maybeHarvestExam(); // 若已进入带 examResultId 的结果页则立即核验安全入库
     } catch (e) { log('solveExam err', e); setNote('考试异常:' + (e && e.message), 'err'); }
     finally { STATE.examRunning = false; }
+  }
+
+  // ===== 结课考试核验安全入库（仅全对满分题，按 examResultId 幂等防重） =====
+  function getExamResultIdFromUrl() {
+    try {
+      const qs = '' + (location.search || '');
+      if (typeof URLSearchParams === 'function') return (new URLSearchParams(qs)).get('examResultId') || '';
+      const m = qs.match(/(?:^|[?&])examResultId=([^&#]+)/i);
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (e) { return ''; }
+  }
+  function getIexamHeaders() {
+    const h = { 'sxz-lang': 'zh_CN' };
+    try {
+      const m = (document.cookie || '').match(/(?:^|;\s*)access_token=([^;]+)/);
+      if (m && m[1]) h.authorization = 'Bearer ' + m[1];
+    } catch (e) {}
+    try {
+      const tid = localStorage.getItem('tenantId') || localStorage.getItem('tenant_id') || (location.pathname.match(/\/iexam\/(\d+)/) || [])[1] || '';
+      if (tid) { h.tenantid = tid; h.tenant_id = tid; }
+      const uid = localStorage.getItem('user_id'); if (uid) h.user_id = uid;
+      const uuid = localStorage.getItem('uuid'); if (uuid) h.uuid = uuid;
+    } catch (e) {}
+    return h;
+  }
+  function extractVerifiedExamItems(data) {
+    if (!data || Number(data.answerDetailsFlag) === -1 || !Array.isArray(data.subjectList)) {
+      return { skipped: true, items: [] };
+    }
+    const TYPE_MAP = { 1: '判断题', 2: '单选题', 3: '多选题', 6: '填空题' };
+    const items = [];
+    const seen = new Set();
+    data.subjectList.forEach((s) => {
+      if (!s) return;
+      const subScore = Number(s.subjectScore);
+      const usrScore = Number(s.userScore);
+      // 严禁收录错题与半对题(answerRight=2 且 userScore<subjectScore)
+      if (Number(s.answerRight) !== 1 || !(subScore > 0) || !(usrScore >= subScore)) return;
+      const qtype = TYPE_MAP[Number(s.subjectType)] || '';
+      if (!qtype) return;
+      const stem = cleanQuestionStem(s.subjectTitle || '');
+      if (normStem(stem).length < 4) return;
+      let texts = [];
+      if (qtype === '填空题') {
+        if (Array.isArray(s.fillBlankVOList) && s.fillBlankVOList.length) {
+          texts = [...s.fillBlankVOList]
+            .sort((a, b) => (+(a && a.index) || 0) - (+(b && b.index) || 0))
+            .map((b) => ('' + ((b && b.userAnswer) || '')).trim());
+        } else if (typeof s.answer === 'string' && s.answer.trim()) {
+          try {
+            const arr = JSON.parse(s.answer);
+            if (Array.isArray(arr)) texts = arr.map((x) => ('' + ((x && x.answer) || '')).trim());
+          } catch (e) {}
+        }
+        if (!texts.length || texts.some((t) => !t)) return;
+      } else {
+        const opts = Array.isArray(s.subjectOptionVOList) ? s.subjectOptionVOList : [];
+        if (qtype === '判断题' && !opts.length) {
+          const a = String(s.answer == null ? '' : s.answer).trim();
+          texts = a === '1' ? ['正确'] : (a === '0' ? ['错误'] : []);
+        } else {
+          const rawIds = String(s.answer || '').split(/[&,\s]+/).map((x) => x.trim()).filter(Boolean);
+          if (!rawIds.length) return;
+          const byOptId = new Map();
+          opts.forEach((o) => {
+            if (o && o.optionId != null) {
+              const txt = ('' + (o.optionTitle || '')).replace(/<[^>]+>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/\s+/g, ' ').trim().replace(/^[A-Z][\.、．\s]+/, '').trim();
+              if (txt) byOptId.set(String(o.optionId), txt);
+            }
+          });
+          texts = rawIds.map((id) => byOptId.get(id) || '').filter(Boolean);
+          if (texts.length !== rawIds.length) return;
+        }
+      }
+      const sig = answerTextsSig(texts, qtype);
+      if (!sig) return;
+      const dedupKey = `${normStem(stem)}|${qtype}|${sig}`;
+      if (seen.has(dedupKey)) return;
+      seen.add(dedupKey);
+      items.push({ stem, qtype, texts });
+    });
+    return { skipped: false, items };
+  }
+  function fetchExamDetailsJson(examResultId) {
+    const url = (location.origin && location.origin !== 'null' ? location.origin : 'https://talent.shixizhi.huawei.com')
+      + '/api/iexam/api/iexam/useranswer/v1/examResults/answerDetails/' + encodeURIComponent(examResultId);
+    const headers = getIexamHeaders();
+    return new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest === 'function') {
+        let settled = false;
+        const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+        const timer = setTimeout(() => done(null), 6500);
+        try {
+          GM_xmlhttpRequest({
+            method: 'GET', url, headers, timeout: 6000,
+            onload: (r) => {
+              clearTimeout(timer);
+              try {
+                if (!r || r.status >= 400) return done(null);
+                const j = JSON.parse(r.responseText || '{}');
+                done(j && j.code === 200 && j.data ? j.data : null);
+              } catch (e) { done(null); }
+            },
+            onerror: () => { clearTimeout(timer); done(null); },
+            ontimeout: () => { clearTimeout(timer); done(null); },
+            onabort: () => { clearTimeout(timer); done(null); },
+          });
+          return;
+        } catch (e) { clearTimeout(timer); }
+      }
+      if (typeof fetch === 'function') {
+        fetch(url, { headers, credentials: 'include' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((j) => resolve(j && j.code === 200 && j.data ? j.data : null))
+          .catch(() => resolve(null));
+      } else resolve(null);
+    });
+  }
+  async function maybeHarvestExam(forceId) {
+    const examResultId = '' + (forceId || getExamResultIdFromUrl() || '').trim();
+    if (!examResultId) return { ok: false, skipped: true, reason: 'no_id' };
+    if (HARVESTED_EXAMS[examResultId] || STATE._harvestingExamId === examResultId) {
+      return { ok: true, skipped: true, cached: HARVESTED_EXAMS[examResultId] || null };
+    }
+    STATE._harvestingExamId = examResultId;
+    try {
+      const data = await fetchExamDetailsJson(examResultId);
+      if (!data) return { ok: false, skipped: false, reason: 'fetch_failed' };
+      const { skipped, items } = extractVerifiedExamItems(data);
+      if (skipped) {
+        HARVESTED_EXAMS[examResultId] = { ts: Date.now(), skipped: true, count: 0 };
+        pruneAndSaveMap(HARVESTED_EXAMS, HARVEST_K, 300);
+        return { ok: true, skipped: true, count: 0 };
+      }
+      let localAdded = 0;
+      items.forEach((it) => { if (knownSet(it.stem, it.qtype, it.texts)) localAdded++; });
+      const remoteRes = items.length ? await bankRemoteAddBatch(items) : { skipped: true, sent: 0 };
+      HARVESTED_EXAMS[examResultId] = { ts: Date.now(), count: items.length, added: localAdded };
+      pruneAndSaveMap(HARVESTED_EXAMS, HARVEST_K, 300);
+      if (items.length) {
+        const msg = `结课已核验收录 ${items.length} 题(本地+${localAdded}${bankBase() ? '/云+' + (remoteRes.sent || 0) : ''}) ✓`;
+        STATE._lastHarvestNoteAt = Date.now();
+        setNote(msg, 'ok');
+      }
+      return { ok: true, skipped: false, count: items.length, localAdded, remoteSent: remoteRes.sent || 0 };
+    } catch (e) {
+      return { ok: false, skipped: false, reason: e && e.message };
+    } finally {
+      if (STATE._harvestingExamId === examResultId) STATE._harvestingExamId = '';
+    }
   }
 
   /* ---------- 课件/文档/图文:翻页、滚动浏览与完成确认 ---------- */
@@ -2206,8 +2733,15 @@
   async function progress() {
     STATE.busy = true;
     try {
-      // 结课考试复盘/答题详情(只读,examContent 路由但每题含"正确答案")— 绝不托管/作答,仅提示
-      if (isExamReviewPage()) { setNote('结课考试复盘页(只读) · 重考请点「再考一次」', 'busy'); return; }
+      // 结课考试复盘/答题详情(只读,examContent 路由但每题含"正确答案"/"我的得分")— 自动核验全对题安全入库,绝不作答
+      if (isExamReviewPage()) {
+        const eid = getExamResultIdFromUrl();
+        if (eid && !HARVESTED_EXAMS[eid] && !STATE._harvestingExamId) maybeHarvestExam(eid);
+        const h = eid && HARVESTED_EXAMS[eid];
+        const msg = '结课考试复盘页(只读)' + (h && h.count ? ` · 已核验入库 ${h.count} 题` : '') + ' · 重考请点「再考一次」';
+        if (!(STATE._lastHarvestNoteAt && Date.now() - STATE._lastHarvestNoteAt < 5000) && STATE.note !== msg) setNote(msg, 'busy');
+        return;
+      }
       // —— 结课考试(独立 examContent 标签,无目录树)优先处理 ——
       // 考试标签(examContent)上题目还没出(须知/风险弹窗阻塞):托管时自动处理须知/确认
       if (/\/examContent/.test(location.pathname) && !onExamPage() && (CFG.autoFinalTest || isExamArmed())) {
@@ -2220,7 +2754,15 @@
         return;
       }
       if (onExamInfoPage()) { if (CFG.autoFinalTest || isExamArmed()) handleExamInfo(); else setNote('结课考试入口 · 点「开始考试」即自动托管(进入/确认/答题/交卷)', 'busy'); return; } // 开新标签需用户真实点
-      if (onExamResultPage()) { setNote('结课考试结果页 · 点「再考一次」即自动托管重考(进入/确认/答题/交卷全自动)', isExamArmed() ? 'ok' : 'busy'); return; } // 点再考一次→arm→新考试页自动托管
+      if (onExamResultPage()) {
+        const eid = getExamResultIdFromUrl();
+        if (eid && !HARVESTED_EXAMS[eid] && !STATE._harvestingExamId) maybeHarvestExam(eid);
+        const h = eid && HARVESTED_EXAMS[eid];
+        const msg = '结课考试结果页' + (h && h.count ? `(已核验收录 ${h.count} 题)` : '') + ' · 点「再考一次」即自动托管重考(进入/确认/答题/交卷全自动)';
+        const kind = isExamArmed() ? 'ok' : 'busy';
+        if (!(STATE._lastHarvestNoteAt && Date.now() - STATE._lastHarvestNoteAt < 5000) && (STATE.note !== msg || STATE.noteKind !== kind)) setNote(msg, kind);
+        return;
+      } // 点再考一次→arm→新考试页自动托管
       const node = currentNodeText();
       if (node !== STATE.curNode) { STATE.curNode = node; STATE._endAt = 0; STATE._nodeChangedAt = Date.now(); STATE._courseDoneSentAt = 0; STATE._courseFinished = false; } // 节点变化(自动切换 or 用户手动跳节)→ 重置每节状态
       if (STATE._courseFinished || (STATE._courseDoneSentAt && Date.now() - STATE._courseDoneSentAt < 8000)) return;
@@ -2280,7 +2822,7 @@
   function handleCmd(cmd) {
     if (cmd === 'start') start();
     else if (cmd === 'stop') stop();
-    else if (cmd === 'cfgReload') { Object.assign(CFG, loadCfg()); try { BANK = JSON.parse(getStoredRaw('taoke_bank', '{}')); } catch (e) {} try { KNOWN_BANK = JSON.parse(getStoredRaw(KNOWN_K, '{}')) || {}; } catch (e) {} pushState(); }
+    else if (cmd === 'cfgReload') { Object.assign(CFG, loadCfg()); try { BANK = JSON.parse(getStoredRaw('taoke_bank', '{}')); } catch (e) {} try { KNOWN_BANK = JSON.parse(getStoredRaw(KNOWN_K, '{}')) || {}; } catch (e) {} try { SYNCED_BANK = JSON.parse(getStoredRaw(SYNC_K, '{}')) || {}; } catch (e) {} try { HARVESTED_EXAMS = JSON.parse(getStoredRaw(HARVEST_K, '{}')) || {}; } catch (e) {} pushState(); }
   }
 
   /* ============================================================ *
@@ -2392,7 +2934,7 @@
     if (panel) return; injectCSS();
     panel = document.createElement('div'); panel.id = 'sxz-panel';
     panel.innerHTML = `
-      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.0'}</i></div></div>
+      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.1'}</i></div></div>
         <div class="tools"><div class="ic" id="sxz-minz" title="收起">${ic('min', 18)}</div></div></div>
       <div id="sxz-body">
         <div id="sxz-banner">${ic('key', 15)}<span>未配置 API Key,点此配置 API Key 与 Base URL</span></div>
@@ -2691,7 +3233,7 @@
   /* ============================================================ *
    *  控制台 API
    * ============================================================ */
-  W.__TAOKE = W.__SXZ = { start, stop, next: advance, solveQuiz, solveExam, onExamPage, KA, autoEvaluate, autoConfirm, evalPop: findEvalPopup, netHeartbeat, examRemainSec, examAnswered, readQuestion, detectType, currentNodeText, getCurrentNodeEl, isFolderNode, expandAllFolders, hasExperBar, isCourseDetailsPage, advanceExperCourse, loadBatch, setBatchActive, findVideos, seekToNearEnd, clickReal, findPlatformNextBtn, fillGapInput, getState, cfg: CFG, state: STATE };
+  W.__TAOKE = W.__SXZ = { start, stop, next: advance, solveQuiz, solveExam, onExamPage, KA, autoEvaluate, autoConfirm, evalPop: findEvalPopup, netHeartbeat, examRemainSec, examAnswered, readQuestion, detectType, currentNodeText, getCurrentNodeEl, isFolderNode, expandAllFolders, hasExperBar, isCourseDetailsPage, advanceExperCourse, loadBatch, setBatchActive, findVideos, seekToNearEnd, clickReal, findPlatformNextBtn, fillGapInput, getState, knownSet, knownGet, knownGetCandidates, repairLocalBank: repairKnownBankStems, repairRemoteBank: bankRepairRemoteStems, bankRemoteAddBatch, bankRemoteSearchAll, cleanQuestionStem, answerTextsSig, extractVerifiedExamItems, maybeHarvestExam, cfg: CFG, state: STATE };
 
   /* ============================================================ *
    *  启动 / 角色分发

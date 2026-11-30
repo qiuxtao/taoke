@@ -77,7 +77,7 @@ export function extractQuestion(root) {
     .replace(/尝试键盘方向键[，,]?\s*切换上下题吧/g, ' ')
     .replace(/返回|随堂测验|结课测试|单选题|多选题|判断题|填空题|已答[:：]?\s*\d+\s*\/\s*\d+|剩余时间[：:]\s*[\d:：]+|满分[：:]\s*\d+\s*分|及格[：:]\s*\d+\s*分|交卷|下一题|上一题|上一讲|下一讲|存疑|收藏|标记|第\s*\d+\s*\/\s*\d+\s*题|[A-Z][\.、．](?=\s)|请输入答案/g, ' ')
     .replace(/[<>＜＞]|&[lg]t;/g, ' ');
-  const stem = full.replace(/\s+/g, ' ').trim().replace(/^\s*\d+\s*[、．.，]\s*/, '').slice(0, 600);
+  const stem = full.replace(/\s+/g, ' ').trim().replace(/^\s*(?:\d{1,3}\s*(?:[、．]|\.(?!\d))\s*|[、．,，]+\s*)+/, '').slice(0, 600);
   return { type, index, total, options, gapInputs, stem };
 }
 

@@ -6,7 +6,7 @@
 
 > 极简 · 纯净 · 极速。默认全功能自动开启：视频秒过 + 课件图文秒过 + 随堂测验 AI 答题 + 自动连播
 
-[![Version](https://img.shields.io/badge/版本-v1.3.0-2563eb?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/版本-v1.3.1-2563eb?style=flat-square)](#)
 [![License](https://img.shields.io/badge/许可证-MIT-475569?style=flat-square)](#)
 [![JavaScript](https://img.shields.io/badge/JavaScript-ES2022-F7DF1E?style=flat-square&logo=javascript&logoColor=black)](#)
 

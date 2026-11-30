@@ -23,6 +23,19 @@ ADMIN_TOKEN = os.environ.get("BANK_ADMIN_TOKEN", "").strip() or BANK_TOKEN
 
 _LOCK = threading.Lock()
 _PUNCT = re.compile(r"[\s　 ,.;:!?，。、；：！？（）()\[\]【】{}<>《》\"'`~·…—\-_/\\|=+*&^%$#@]+")
+_HTML_TAG = re.compile(r"<[^>]+>")
+_PREFIX_NUM = re.compile(r"^\s*(?:\d{1,3}\s*(?:[、．]|\.(?!\d))\s*|[、．,，]+\s*)+")
+_TAIL_QTYPE = re.compile(r"[（(]\s*(?:单选题|多选题|判断题|填空题)\s*[）)]")
+
+
+def clean_stem_text(s):
+    """清理题干中的 HTML 标签、随机题号前缀与尾缀题型标记，对齐前端提纯结果。"""
+    txt = str(s or "")
+    txt = _HTML_TAG.sub(" ", txt).replace("&nbsp;", " ")
+    txt = _TAIL_QTYPE.sub(" ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    txt = _PREFIX_NUM.sub("", txt).strip()
+    return txt[:1000]
 
 
 def norm(s):
@@ -30,9 +43,32 @@ def norm(s):
     return _PUNCT.sub("", (s or "")).lower()
 
 
-def ans_key(texts):
-    """生成答案去重键，保留顺序敏感场景外的一致去重。"""
-    return "|".join(sorted(norm(t) for t in texts if norm(t)))
+def stem_norm_key(s):
+    """先做语义清洗再归一化题干，避免题号/括注题型差异产生重复条目。"""
+    return norm(clean_stem_text(s))
+
+
+def norm_qtype(qtype):
+    qt = (qtype or "").strip()
+    if "多选" in qt:
+        return "多选题"
+    if "单选" in qt:
+        return "单选题"
+    if "判断" in qt:
+        return "判断题"
+    if "填空" in qt:
+        return "填空题"
+    return qt
+
+
+def ans_key(texts, qtype=""):
+    """生成答案去重键：填空题保留空位顺序，选择/判断题排序去重免疫乱序。"""
+    parts = [norm(t) for t in (texts or []) if norm(t)]
+    if not parts:
+        return ""
+    if "填空" in (qtype or ""):
+        return "|".join(parts)
+    return "|".join(sorted(set(parts)))
 
 
 def db():
@@ -43,11 +79,11 @@ def db():
 
 
 def init():
-    """初始化数据库目录与 answers / add_log 表结构。"""
+    """初始化数据库目录、表结构，并幂等清洗历史脏题干与合并重复项。"""
     db_dir = os.path.dirname(os.path.abspath(DB))
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
-    with db() as c:
+    with _LOCK, db() as c:
         c.execute(
             """CREATE TABLE IF NOT EXISTS answers(
                 id INTEGER PRIMARY KEY,
@@ -66,6 +102,7 @@ def init():
                 id INTEGER PRIMARY KEY,
                 ts TEXT, action TEXT, stem TEXT, qtype TEXT, texts TEXT, votes INTEGER, note TEXT)"""
         )
+        migrate_clean_stems(c)
         c.commit()
 
 
@@ -73,12 +110,20 @@ def _utc_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _row_out(r):
+def _parse_texts(raw):
     try:
-        texts = json.loads(r[0])
+        t = json.loads(raw)
+        return t if isinstance(t, list) else ([str(t)] if t else [])
     except Exception:
-        texts = [r[0]] if r[0] else []
-    return {"texts": texts, "qtype": r[1], "stem": r[2], "votes": r[3]}
+        return [raw] if raw else []
+
+
+def _row_out(r, candidates=None):
+    texts = _parse_texts(r[0])
+    out = {"texts": texts, "qtype": r[1], "stem": r[2], "votes": r[3]}
+    if candidates is not None:
+        out["candidates"] = candidates
+    return out
 
 
 def _log(action, stem, qtype, texts, votes, note=""):
@@ -102,20 +147,22 @@ def _log(action, stem, qtype, texts, votes, note=""):
 
 
 def search(q, qtype=None):
-    """按题干精确或高相似度子串检索正确答案内容数组。"""
-    ns = norm(q)
+    """按题干精确或高相似度子串检索正确答案内容数组与同题干多候选列表。"""
+    ns = stem_norm_key(q)
     if len(ns) < 4:
         return None
-    qt = (qtype or "").strip()
+    qt = norm_qtype(qtype)
     with db() as c:
         rows = c.execute(
             "SELECT ans_texts,qtype,stem,votes,stem_norm FROM answers WHERE stem_norm=? ORDER BY votes DESC, id DESC",
             (ns,),
         ).fetchall()
         if rows and qt:
-            typed = [r for r in rows if (r[1] or "").strip() == qt]
-            if typed:
-                rows = typed
+            rows = sorted(
+                rows,
+                key=lambda r: (1 if norm_qtype(r[1]) == qt else 0, r[3]),
+                reverse=True,
+            )
         if not rows and len(ns) >= 8:
             cand = c.execute(
                 "SELECT ans_texts,qtype,stem,votes,stem_norm FROM answers WHERE instr(stem_norm,?)>0 OR instr(?,stem_norm)>0",
@@ -125,58 +172,144 @@ def search(q, qtype=None):
             def score(r):
                 sn = r[4]
                 ratio = min(len(sn), len(ns)) / max(len(sn), len(ns)) if max(len(sn), len(ns)) else 0
-                same_type = 1 if (qt and (r[1] or "").strip() == qt) else 0
+                same_type = 1 if (qt and norm_qtype(r[1]) == qt) else 0
                 return (same_type, ratio, r[3])
 
             def ratio_of(sn):
                 return min(len(sn), len(ns)) / max(len(sn), len(ns)) if max(len(sn), len(ns)) else 0
 
             rows = sorted((r for r in cand if ratio_of(r[4]) >= 0.82), key=score, reverse=True)
-    return _row_out(rows[0]) if rows else None
+    if not rows:
+        return None
+    candidates = [{"texts": _parse_texts(r[0]), "qtype": r[1], "votes": r[3]} for r in rows[:8]]
+    return _row_out(rows[0], candidates=candidates)
+
+
+def _prepare_entry(stem, qtype, texts):
+    """统一清洗单条题目并生成 (clean_stem, stem_norm, qtype_norm, clean_texts, ans_key)。"""
+    clean_stem = clean_stem_text(stem)
+    ns = norm(clean_stem)
+    qt = norm_qtype(qtype)[:40]
+    clean_texts = [("" + str(t)).strip()[:500] for t in (texts or []) if str(t).strip()]
+    key = ans_key(clean_texts, qt)
+    return clean_stem, ns, qt, clean_texts, key
+
+
+def _add_prepared_locked(c, clean_stem, ns, qt, clean_texts, key):
+    if len(ns) < 4 or not clean_texts or not key:
+        return None, False
+    existed = c.execute(
+        "SELECT id, votes FROM answers WHERE stem_norm=? AND ans_key=?",
+        (ns, key),
+    ).fetchone()
+    now = _utc_iso()
+    if existed:
+        votes = int(existed[1] or 1) + 1
+        c.execute(
+            """UPDATE answers SET votes=?, updated_at=?, stem=?,
+               qtype=CASE WHEN ?<>'' THEN ? ELSE qtype END, ans_texts=? WHERE id=?""",
+            (votes, now, clean_stem, qt, qt, json.dumps(clean_texts, ensure_ascii=False), existed[0]),
+        )
+        return votes, False
+    c.execute(
+        """INSERT INTO answers(stem_norm,stem,qtype,ans_texts,ans_key,votes,updated_at)
+           VALUES(?,?,?,?,?,1,?)""",
+        (ns, clean_stem, qt, json.dumps(clean_texts, ensure_ascii=False), key, now),
+    )
+    return 1, True
+
+
+def migrate_clean_stems(conn):
+    """幂等清理库中历史脏题干（前导顿号/题号/括注）并与同归一化记录去重合并。"""
+    rows = conn.execute(
+        "SELECT id,stem_norm,stem,qtype,ans_texts,ans_key,votes,updated_at FROM answers ORDER BY id ASC"
+    ).fetchall()
+    for row_id, old_sn, old_stem, old_qt, raw_texts, old_ak, votes, updated_at in rows:
+        texts = _parse_texts(raw_texts)
+        clean_stem, new_sn, new_qt, clean_texts, new_ak = _prepare_entry(old_stem or "", old_qt or "", texts)
+        if len(new_sn) < 4 or not clean_texts or not new_ak:
+            continue
+        if clean_stem == (old_stem or "") and new_sn == old_sn and new_qt == (old_qt or "") and new_ak == old_ak:
+            continue
+        conflict = conn.execute(
+            "SELECT id, votes, updated_at FROM answers WHERE stem_norm=? AND ans_key=? AND id<>?",
+            (new_sn, new_ak, row_id),
+        ).fetchone()
+        if conflict:
+            cid, cvotes, cupd = conflict
+            merged_votes = int(cvotes or 1) + int(votes or 1)
+            latest_upd = max(cupd or "", updated_at or "") or _utc_iso()
+            conn.execute(
+                "UPDATE answers SET votes=?, updated_at=?, stem=?, qtype=?, ans_texts=? WHERE id=?",
+                (merged_votes, latest_upd, clean_stem, new_qt, json.dumps(clean_texts, ensure_ascii=False), cid),
+            )
+            conn.execute("DELETE FROM answers WHERE id=?", (row_id,))
+        else:
+            conn.execute(
+                "UPDATE answers SET stem_norm=?, stem=?, qtype=?, ans_texts=?, ans_key=? WHERE id=?",
+                (new_sn, clean_stem, new_qt, json.dumps(clean_texts, ensure_ascii=False), new_ak, row_id),
+            )
 
 
 def add_item(stem, qtype, texts):
     """写入或票数+1一条题目记录。"""
-    ns = norm(stem)
-    clean_texts = [("" + str(t)).strip()[:500] for t in (texts or []) if str(t).strip()]
-    if len(ns) < 4 or not clean_texts:
+    clean_stem, ns, qt, clean_texts, key = _prepare_entry(stem, qtype, texts)
+    if len(ns) < 4 or not clean_texts or not key:
         return None
-    key = ans_key(clean_texts)
-    if not key:
-        return None
-    now = _utc_iso()
     with _LOCK, db() as c:
-        c.execute(
-            """INSERT INTO answers(stem_norm,stem,qtype,ans_texts,ans_key,votes,updated_at)
-               VALUES(?,?,?,?,?,1,?)
-               ON CONFLICT(stem_norm,ans_key) DO UPDATE SET
-                 votes=votes+1,
-                 updated_at=excluded.updated_at,
-                 stem=excluded.stem,
-                 qtype=CASE WHEN excluded.qtype<>'' THEN excluded.qtype ELSE answers.qtype END,
-                 ans_texts=excluded.ans_texts""",
-            (ns, (stem or "")[:1000], (qtype or "")[:40], json.dumps(clean_texts, ensure_ascii=False), key, now),
-        )
+        votes, inserted = _add_prepared_locked(c, clean_stem, ns, qt, clean_texts, key)
         c.commit()
-        v = c.execute("SELECT votes FROM answers WHERE stem_norm=? AND ans_key=?", (ns, key)).fetchone()
-    votes = v[0] if v else 1
-    _log("add", stem, qtype, clean_texts, votes)
+    _log("add" if inserted else "merge", clean_stem, qt, clean_texts, votes)
     return votes
 
 
-def add_batch(items):
-    """批量写入题目条目，返回成功写入或累加条数。"""
-    ok_count = 0
+def add_batch_detail(items):
+    """批内先按 (stem_norm, ans_key) 自去重再落盘，返回新增与合并统计。"""
+    seen = set()
+    prepared = []
+    deduped = 0
     for it in items or []:
         if not isinstance(it, dict):
             continue
         texts = it.get("texts")
         if texts is None and it.get("answer_texts") is not None:
             texts = it.get("answer_texts")
-        v = add_item(it.get("stem", ""), it.get("qtype", ""), texts or [])
-        if v is not None:
-            ok_count += 1
-    return ok_count
+        entry = _prepare_entry(it.get("stem", ""), it.get("qtype", ""), texts or [])
+        _, ns, _, clean_texts, key = entry
+        if len(ns) < 4 or not clean_texts or not key:
+            continue
+        sig = (ns, key)
+        if sig in seen:
+            deduped += 1
+            continue
+        seen.add(sig)
+        prepared.append(entry)
+
+    if not prepared:
+        return {"ok_count": 0, "inserted": 0, "merged": 0, "deduped": deduped}
+
+    inserted_cnt = 0
+    merged_cnt = 0
+    logs = []
+    with _LOCK, db() as c:
+        for clean_stem, ns, qt, clean_texts, key in prepared:
+            votes, inserted = _add_prepared_locked(c, clean_stem, ns, qt, clean_texts, key)
+            if votes is None:
+                continue
+            if inserted:
+                inserted_cnt += 1
+            else:
+                merged_cnt += 1
+            logs.append(("add" if inserted else "merge", clean_stem, qt, clean_texts, votes))
+        c.commit()
+    for action, clean_stem, qt, clean_texts, votes in logs:
+        _log(action, clean_stem, qt, clean_texts, votes)
+    return {"ok_count": inserted_cnt + merged_cnt, "inserted": inserted_cnt, "merged": merged_cnt, "deduped": deduped}
+
+
+def add_batch(items):
+    """批量写入题目条目，返回成功写入或累加条数（批内自动去重）。"""
+    return add_batch_detail(items)["ok_count"]
 
 
 def delete_item(stem=None, qtype=None, ans_key_val=None, row_id=None):
@@ -185,7 +318,7 @@ def delete_item(stem=None, qtype=None, ans_key_val=None, row_id=None):
         if row_id is not None:
             n = c.execute("DELETE FROM answers WHERE id=?", (row_id,)).rowcount
         else:
-            ns = norm(stem or "")
+            ns = stem_norm_key(stem or "")
             if len(ns) < 1:
                 return 0
             sql, args = "DELETE FROM answers WHERE stem_norm=?", [ns]
@@ -506,8 +639,14 @@ class H(BaseHTTPRequestHandler):
 
             if path.endswith("/add"):
                 if isinstance(data.get("items"), list):
-                    cnt = add_batch(data["items"])
-                    return self._send(200, {"ok": True, "added": cnt})
+                    stat = add_batch_detail(data["items"])
+                    return self._send(200, {
+                        "ok": True,
+                        "added": stat["ok_count"],
+                        "inserted": stat["inserted"],
+                        "merged": stat["merged"],
+                        "deduped": stat["deduped"],
+                    })
                 texts = data.get("texts")
                 if texts is None and data.get("answer_texts") is not None:
                     texts = data.get("answer_texts")
