@@ -36,7 +36,8 @@ test('DOM 面板加载与按钮点击交互测试', async (t) => {
     const titles = panel.querySelector('#sxz-head .titles');
     assert.ok(titles, '找到头部标题栏');
     assert.ok(titles.textContent.includes('桃课'), '标题包含桃课');
-    assert.ok(titles.textContent.includes('v1.2.0'), '标题右侧包含版本号');
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.ok(titles.textContent.includes(`v${pkg.version}`), '标题右侧包含版本号');
     assert.strictEqual(titles.textContent.includes('shixizhi'), false, '头部标题不包含 shixizhi');
 
     // 测试设置按钮已移除

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         桃课
 // @namespace    https://github.com/qiuxtao/taoke
-// @version      1.2.0
+// @version      1.3.0
 // @description  华为实习之全自动刷课助手：视频秒过(直跳结尾/静音/倍速)+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验(单选/多选/判断/填空全自动 AI答题 GPT5.5/DeepSeek 可切,题库优先+AI兜底)+自动下一讲。
 // @author       qiuxtao
 // @match        https://talent.shixizhi.huawei.com/*
@@ -36,6 +36,31 @@
   const KNOWN_K = 'taoke_known_v1';
   let BANK = {}; try { BANK = JSON.parse(getStoredRaw('taoke_bank', '{}')); } catch (e) { BANK = {}; }
   let KNOWN_BANK = {}; try { KNOWN_BANK = JSON.parse(getStoredRaw(KNOWN_K, '{}')) || {}; } catch (e) { KNOWN_BANK = {}; }
+  const BATCH_K = 'taoke_batch_v1';
+  const BATCH_TTL_MS = 15 * 60 * 1000;
+  function loadBatch() {
+    try {
+      const b = JSON.parse(GM_getValue(BATCH_K, '{}')) || {};
+      if (!b || !b.active || !b.ts || (Date.now() - b.ts > BATCH_TTL_MS)) return { active: false, ts: 0, done: {} };
+      b.done = b.done || {};
+      return b;
+    } catch (e) { return { active: false, ts: 0, done: {} }; }
+  }
+  function saveBatch(b) { try { GM_setValue(BATCH_K, JSON.stringify(b || { active: false, ts: 0, done: {} })); } catch (e) {} }
+  function markCourseDoneInBatch(keys) {
+    const b = loadBatch();
+    if (!b.active) return;
+    (keys || []).filter(Boolean).forEach((k) => { b.done['' + k] = Date.now(); });
+    b.ts = Date.now();
+    saveBatch(b);
+  }
+  function setBatchActive(active) {
+    const b = active ? loadBatch() : { active: false, ts: 0, done: {} };
+    b.active = !!active;
+    b.ts = active ? Date.now() : 0;
+    b.done = b.done || {};
+    saveBatch(b);
+  }
   const cleanBaseUrl = (u) => (u || '').trim().replace(/\/+$/, '');
   function apiBase() { return cleanBaseUrl(CFG.baseURL); }
   function apiModel() { return (CFG.model || '').trim(); }
@@ -61,6 +86,29 @@
   const q = (s, r) => { try { return (r || document).querySelector(s); } catch (e) { return null; } };
   const qa = (s, r) => { try { return [...(r || document).querySelectorAll(s)]; } catch (e) { return []; } };
   const vis = (el) => el && el.offsetParent !== null;
+  function isTaokeUiEl(el) {
+    try { return !!(el && typeof el.closest === 'function' && el.closest('#sxz-panel, #sxz-fab')); } catch (e) { return false; }
+  }
+  // 读取宿主页面正文文本，剔除桃课悬浮窗(#sxz-panel/#sxz-fab)，避免面板状态栏文本干扰题号/得分匹配
+  function pageBodyText() {
+    const b = typeof document !== 'undefined' && document ? document.body : null;
+    if (!b) return '';
+    const children = b.childNodes;
+    if (!children || !children.length) return b.innerText || b.textContent || '';
+    let hasUi = false;
+    for (let i = 0; i < children.length; i++) {
+      const id = children[i] && children[i].id;
+      if (id === 'sxz-panel' || id === 'sxz-fab') { hasUi = true; break; }
+    }
+    if (!hasUi) return b.innerText || b.textContent || '';
+    const parts = [];
+    for (let i = 0; i < children.length; i++) {
+      const n = children[i];
+      if (!n || (n.id && (n.id === 'sxz-panel' || n.id === 'sxz-fab'))) continue;
+      parts.push(n.nodeType === 1 ? (n.innerText || n.textContent || '') : (n.textContent || ''));
+    }
+    return parts.join('\n');
+  }
   function blurActiveInput() {
     try {
       const ae = document.activeElement;
@@ -327,7 +375,7 @@
     }
     return true;
   }
-  function findByText(re, tags) { return qa(tags || 'div,span,button,a,p,li').find((el) => vis(el) && el.children.length <= 1 && re.test((el.innerText || el.textContent || '').trim())); }
+  function findByText(re, tags) { return qa(tags || 'div,span,button,a,p,li').find((el) => vis(el) && !isTaokeUiEl(el) && el.children.length <= 1 && re.test((el.innerText || el.textContent || '').trim())); }
 
   function isElHidden(el) {
     let p = el, d = 0;
@@ -430,6 +478,48 @@
     return /icon-catalog-exam/.test(nodeIconRef(n)) || /结课测试|期末|结业考试/.test((n.innerText || n.textContent || '').trim());
   }
 
+  // 判定章节文件夹节点（如「实验」）：有展开箭头或紧邻子节点容器，且自身无具体内容类型图标（#icon-catalog-*）
+  function isFolderNode(n) {
+    if (!n) return false;
+    if (/icon-catalog-/i.test(nodeIconRef(n))) return false;
+    if (n.querySelector('.anticon-caret-right, .anticon-caret-down, .el-tree-node__expand-icon:not(.is-leaf), .ant-tree-switcher_open, .ant-tree-switcher_close')) return true;
+    const sib = n.nextElementSibling;
+    if (sib && /children|sub/i.test(sib.className || '') && sib.querySelector('.tree-node-content, .el-tree-node__content, [class*="tree-node-content"], [class*="catalog-item"]')) return true;
+    return false;
+  }
+
+  // 展开所有折叠章节（兼容 Element / AntD 及华为新版 .tree-node + .anticon-caret-right 结构）
+  function expandAllFolders() {
+    qa('.el-tree-node__expand-icon:not(.expanded), .ant-tree-switcher_close, [class*="switcher"][class*="close"], [class*="collapsed"]').forEach((switcher) => {
+      if (vis(switcher)) clickReal(switcher);
+    });
+    qa('.tree-node-content, .el-tree-node__content').forEach((n) => {
+      if (!vis(n) || !isFolderNode(n)) return;
+      const wrap = (typeof n.closest === 'function' && n.closest('.tree-node, .el-tree-node')) || n.parentElement;
+      const ch = wrap && wrap.querySelector('.tree-node-children, .el-tree-node__children');
+      const caret = n.querySelector('.anticon-caret-right');
+      const st = caret && (caret.getAttribute('style') || '');
+      if (ch && !ch.classList.contains('is-expanded') && !/rotate\(90deg\)/i.test(st)) {
+        if (isElHidden(ch) || caret) clickReal(n);
+      }
+    });
+  }
+
+  function notifyCourseDone() {
+    const now = Date.now();
+    if (now - (STATE._courseDoneSentAt || 0) < 4000) return;
+    STATE._courseDoneSentAt = now;
+    STATE._courseFinished = true;
+    setNote('本门课程已全部完成 ✓', 'ok');
+    if (!IS_TOP) {
+      try { window.parent.postMessage({ __taoke: 'courseDone', __sxz: 'courseDone', url: location.href }, '*'); } catch (e) {}
+    } else if (typeof advanceExperCourse === 'function' && hasExperBar()) {
+      advanceExperCourse();
+    } else {
+      stop(true);
+    }
+  }
+
   // 查找平台原生的「下一讲」/「下一小节」按钮（归约到可点击按钮载体，避免内部 span 与外层 button 重复触发）
   function findPlatformNextBtn() {
     const selectors = [
@@ -481,10 +571,8 @@
       const before = currentNodeText();
       log('准备切入下一讲，当前小节:', before);
 
-      // 策略 A：展开折叠大章并按目录树精确点击下一个目标节点（目标固定幂等，绝不会连跳下下讲）
-      qa('.el-tree-node__expand-icon:not(.expanded), .ant-tree-switcher_close, [class*="switcher"][class*="close"], [class*="collapsed"]').forEach((switcher) => {
-        if (vis(switcher)) clickReal(switcher);
-      });
+      // 策略 A：展开折叠大章并按目录树精确点击下一个目标节点（过滤章节文件夹，优先向后，末尾再回扫补漏）
+      expandAllFolders();
       await sleep(300);
 
       const nodes = qa('.tree-node-content, .el-tree-node__content, [class*="tree-node-content"], [class*="catalog-item"]');
@@ -502,23 +590,43 @@
         curIdx = nodes.findIndex((n) => cleanNodeText(n).indexOf(cn) >= 0);
       }
 
+      const classifyNode = (n) => {
+        if (isFolderNode(n)) return 'folder';
+        const ref = nodeIconRef(n), txt = cleanNodeText(n);
+        if (isExamNode(n)) return 'exam';
+        if (/icon-catalog-quiz/.test(ref) || /随堂测验|测验/.test(txt)) return 'quiz';
+        if (/icon-catalog-(video|edm|document|courseware|file|pdf|article|doc|image|pic|graphic)/.test(ref) ||
+          /课件|资料|文档|图文|实验|指南|手册|简介|阅读|PPT|PDF/i.test(txt) ||
+          n.querySelector('.header-icon')) return 'content';
+        return 'other';
+      };
+
       let targetIdx = -1, examStop = false;
       for (let i = curIdx + 1; i < nodes.length; i++) {
-        const n = nodes[i], ref = nodeIconRef(n);
-        if (isExamNode(n)) {
+        const n = nodes[i], kind = classifyNode(n);
+        if (kind === 'exam') {
           if (CFG.autoFinalTest && !isLeafDone(n)) { targetIdx = i; break; }
           examStop = true;
           break;
         }
-        const isQuiz = /icon-catalog-quiz/.test(ref) || /随堂测验|测验/.test(cleanNodeText(n));
-        const isExam = isExamNode(n);
-        const isContent = /icon-catalog-(video|edm|document|courseware|file|pdf|article|doc|image|pic)/.test(ref) ||
-          /课件|资料|文档|图文|实验|指南|手册|简介|阅读|PPT|PDF/i.test(cleanNodeText(n)) ||
-          (n.querySelector('.header-icon') && !isQuiz && !isExam);
-        if (!isQuiz && !isContent) continue;
-        if (isContent && isLeafDone(n)) continue;
+        if (kind !== 'quiz' && kind !== 'content') continue;
+        if (kind === 'content' && isLeafDone(n)) continue;
         targetIdx = i;
         break;
+      }
+
+      // 若后面无待学小节且非考试阻断，从头回扫一次前面可能漏勾的内容叶子节点（同一节最多补扫 1 次防死循环）
+      if (targetIdx < 0 && !examStop && curIdx > 0) {
+        STATE._rescanSeen = STATE._rescanSeen || {};
+        for (let i = 0; i < curIdx; i++) {
+          const n = nodes[i];
+          const rescanKey = i + ':' + cleanNodeText(n);
+          if (classifyNode(n) === 'content' && !isLeafDone(n) && !STATE._rescanSeen[rescanKey]) {
+            STATE._rescanSeen[rescanKey] = 1;
+            targetIdx = i;
+            break;
+          }
+        }
       }
 
       if (targetIdx >= 0) {
@@ -542,6 +650,15 @@
         return false;
       }
 
+      const contentLeaves = nodes.filter((n) => classifyNode(n) === 'content');
+      const allContentDone = contentLeaves.length > 0 && contentLeaves.every(isLeafDone);
+
+      // 目录内容小节已全部完成且无待学节/测验时直接结束本课，避免点击平台「下一讲」重游已打勾小节
+      if (allContentDone && targetIdx < 0) {
+        notifyCourseDone();
+        return false;
+      }
+
       // 策略 B：目录节点未命中或未响应时，兜底严格单次点击平台原生「下一讲」按钮（绝不连点或穿透父级）
       const platformNext = findPlatformNextBtn();
       if (platformNext) {
@@ -549,10 +666,14 @@
         setNote('点击平台「下一讲」…', 'busy');
         clickReal(platformNext);
         STATE._lastAdvanceAt = Date.now();
-        await waitNodeSwitch(before, 400, 12);
-        return true;
+        const switched = await waitNodeSwitch(before, 400, 12);
+        if (switched || !nodes.length) return true;
       }
 
+      if (nodes.length > 0 && targetIdx < 0) {
+        notifyCourseDone();
+        return false;
+      }
       setNote('所有小节已刷完或等待切换…', 'busy');
       return false;
     } finally {
@@ -575,7 +696,7 @@
     if (/结课测试|期末|结业考试/.test(cur)) return CFG.autoFinalTest ? 'quiz' : 'final';
     const currNode = getCurrentNodeEl();
     const ref = currNode ? nodeIconRef(currNode) : '';
-    if (/icon-catalog-(edm|document|courseware|file|pdf|article|doc|image|pic)/.test(ref)) return 'courseware';
+    if (/icon-catalog-(edm|document|courseware|file|pdf|article|doc|image|pic|graphic)/.test(ref)) return 'courseware';
     if (/icon-catalog-quiz/.test(ref)) return 'quiz';
     if (/icon-catalog-video/.test(ref)) return 'video';
     if (/课件|资料|文档|图文|实验|指南|手册|简介|阅读|PPT|PDF|word/i.test(cur)) return 'courseware';
@@ -879,9 +1000,10 @@
   function readQuestion() {
     const typeEl = q('.type-name') || findByText(/^(单选题|多选题|判断题|填空题)$/);
     let type = typeEl ? (typeEl.innerText || '').trim() : '';
-    const idxM = (document.body.innerText || '').match(/第\s*(\d+)\s*\/\s*(\d+)\s*题/);
+    const pageTxt = pageBodyText();
+    const idxM = pageTxt.match(/第\s*(\d+)\s*\/\s*(\d+)\s*题/);
     const index = idxM ? +idxM[1] : 1, total = idxM ? +idxM[2] : 1;
-    const ansM = (document.body.innerText || '').match(/已答[:：]?\s*(\d+)\s*\/\s*(\d+)/);
+    const ansM = pageTxt.match(/已答[:：]?\s*(\d+)\s*\/\s*(\d+)/);
     const answered = ansM ? +ansM[1] : 0;
     const options = getOptionEls().map((it, idx) => {
       const con = q('.option-content', it);
@@ -1117,13 +1239,13 @@
     let ok = false;
     for (let k = 0; k < 14 && currentNodeText() === startNode && !STATE.quizAbort; k++) {
       await sleep(500);
-      if (/第\s*\d+\s*\/\s*[1-9]\d*\s*题/.test(document.body.innerText || '')) { ok = true; break; }
+      if (/第\s*\d+\s*\/\s*[1-9]\d*\s*题/.test(pageBodyText())) { ok = true; break; }
     }
     if (!ok) return [];
     await sleep(300);
     const out = []; let guard = 0, last = -1;
     while (guard++ < 40 && currentNodeText() === startNode && !STATE.quizAbort) {
-      const m = (document.body.innerText || '').match(/第\s*(\d+)\s*\/\s*(\d+)\s*题/);
+      const m = pageBodyText().match(/第\s*(\d+)\s*\/\s*(\d+)\s*题/);
       if (!m) break;
       const c = +m[1], t = +m[2];
       const rq = readQuestion();
@@ -1187,7 +1309,7 @@
       clickReal(nb);
       for (let w = 0; w < 8 && currentNodeText() === startNode && !STATE.quizAbort; w++) {
         await sleep(280);
-        const nm = (document.body.innerText || '').match(/第\s*(\d+)\s*\/\s*(\d+)\s*题/);
+        const nm = pageBodyText().match(/第\s*(\d+)\s*\/\s*(\d+)\s*题/);
         if (nm && +nm[1] !== c) break;
       }
       await sleep(160);
@@ -1243,7 +1365,7 @@
     return it ? { el: it, label: q('label', it) || it } : null;
   }
   // 交卷结果:总分(满分)取"及格分/总分"的总分;我的得分取最高分;满分 = best>=total
-  function quizResult() { const body = document.body.innerText || ''; let total = null, best = null; const se = q('.score.img-box') || q('.score'); const tm = ((se && se.innerText) || '').match(/(\d+)\s*\/\s*(\d+)/); if (tm) total = +tm[2]; const be = q('.greenScore') || q('.redScore') || q('.myScore .get-score') || q('.right .get-score') || q('.get-score-box') || q('.myScore.img-box'); if (be) { const bm = (be.innerText || '').match(/(\d+)/); if (bm) best = +bm[1]; } if (total == null) { const m = body.match(/总分[^0-9]{0,4}(\d+)/); if (m) total = +m[1]; } const pass = /通过|及格|合格/.test(body) && !/不通过|不合格|未通过/.test(body); return { best, total, pass, perfect: total != null && best != null && best >= total }; }
+  function quizResult() { const body = pageBodyText(); let total = null, best = null; const se = q('.score.img-box') || q('.score'); const tm = ((se && se.innerText) || '').match(/(\d+)\s*\/\s*(\d+)/); if (tm) total = +tm[2]; const be = q('.greenScore') || q('.redScore') || q('.myScore .get-score') || q('.right .get-score') || q('.get-score-box') || q('.myScore.img-box'); if (be) { const bm = (be.innerText || '').match(/(\d+)/); if (bm) best = +bm[1]; } if (total == null) { const m = body.match(/总分[^0-9]{0,4}(\d+)/); if (m) total = +m[1]; } const pass = /通过|及格|合格/.test(body) && !/不通过|不合格|未通过/.test(body); return { best, total, pass, perfect: total != null && best != null && best >= total }; }
   function cacheDetailAnswers(detail) {
     let cached = 0;
     const remoteItems = [];
@@ -1313,7 +1435,7 @@
         triggerSubmit: clickSubmit,
         findAndClickConfirm: clickConfirmBtn,
         isDone: () => {
-          const b = document.body.innerText || '';
+          const b = pageBodyText();
           return /我的得分|再测一次/.test(b) && !/确认要提交/.test(b);
         },
         shouldContinue: () => !STATE.quizAbort && currentNodeText() === startNode,
@@ -1432,7 +1554,7 @@
    * ============================================================ */
   // 是否在结课考试作答页(URL examContent + 有题型组件;水印/无目录树)。不依赖 currentNodeText。
   // 答题详情/复盘页也走 examContent 路由且有 .type-name;靠每题级"正确答案：X"/"我的得分：X 分"判定(注意:结果汇总页"答题详情/考试报告"是按钮文字、"您的得分"非"我的得分",不能用来判复盘)
-  function isExamReviewPage() { try { return /正确答案[：:]\s*[A-Z]|我的得分[：:]/.test((document.body && document.body.innerText) || ''); } catch (e) { return false; } }
+  function isExamReviewPage() { try { return /正确答案[：:]\s*[A-Z]|我的得分[：:]/.test(pageBodyText()); } catch (e) { return false; } }
   function onExamPage() { return (/\/examContent(\?|$)/.test(PATH + location.search) || (/\/iexam\//.test(PATH) && !!q('.exam-watermark') && !!q('.type-name'))) && !isExamReviewPage(); }
   // 结课考试结果汇总页(/examResult):显示得分/通过 + 「再考一次」「答题详情」按钮。用户点「再考一次」即 arm 托管重考。
   function onExamResultPage() { return /\/examResult(\?|$)/.test(PATH + location.search); }
@@ -1490,13 +1612,13 @@
   }
   // 解析"剩余时间：HH:MM:SS"(或 MM:SS)→ 秒;读不到返回 null(读不到时不强制交卷)
   function examRemainSec() {
-    const body = document.body.innerText || '';
+    const body = pageBodyText();
     const m = body.match(/剩余\s*时间[:：]?\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?/);
     if (!m) { const m2 = body.match(/(\d{1,2})\s*:\s*(\d{2})\s*:\s*(\d{2})/); if (m2) return (+m2[1]) * 3600 + (+m2[2]) * 60 + (+m2[3]); return null; }
     return m[3] != null ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) : (+m[1]) * 60 + (+m[2]);
   }
   // 考试"已答 X/Y":examContent 顶部"已答：X/50"。复用 readQuestion 解析(answered/total)。
-  function examAnswered() { const r = readQuestion(); const m = (document.body.innerText || '').match(/已答[:：]?\s*(\d+)\s*\/\s*(\d+)/); return { a: m ? +m[1] : (r.answered || 0), t: m ? +m[2] : (r.total || 0) }; }
+  function examAnswered() { const r = readQuestion(); const m = pageBodyText().match(/已答[:：]?\s*(\d+)\s*\/\s*(\d+)/); return { a: m ? +m[1] : (r.answered || 0), t: m ? +m[2] : (r.total || 0) }; }
   const EXAM_SUBMIT_FLOOR = 90; // 剩余 < 90s 立即交卷
   function examTimeCritical() { const s = examRemainSec(); return s != null && s <= EXAM_SUBMIT_FLOOR; }
   const isExamGapQ = (qd) => !!(qd && (/填空/.test(qd.type) || (!qd.options.length && qd.gapInputs && qd.gapInputs.length > 0)));
@@ -1544,7 +1666,7 @@
   async function examSubmit(reason) {
     setNote('交卷中(' + (reason || '完成') + ')…', 'busy');
     const examDone = () => {
-      const body = document.body.innerText || '';
+      const body = pageBodyText();
       return !onExamPage() || /我的得分|考试结果|本次得分|已交卷|提交成功|您的得分|客观题正确题数/.test(body);
     };
     const res = await submitWithConfirmLoop({
@@ -1777,6 +1899,11 @@
   }
   function hostScroller() {
     const list = [
+      q('.learn-content-main-overflow'),
+      q('#innerContent'),
+      q('.content-style-graphic'),
+      q('.content-style'),
+      q('#myBtn'),
       q('.content-document'),
       q('.courseware-wrapper'),
       q('.contentArea'),
@@ -1928,6 +2055,21 @@
       });
     }
   }
+  function exposeGraphicBottom() {
+    try {
+      if (!IS_TOP) window.parent.postMessage({ __taoke: 'scrollHost', __sxz: 'scrollHost' }, '*');
+    } catch (e) {}
+    try {
+      const over = q('.learn-content-main-overflow') || q('#innerContent');
+      if (over && Math.abs(over.scrollTop - (over.scrollHeight - over.clientHeight)) > 15) jumpScrollToBottom(over);
+      const g = q('.content-style-graphic') || q('.content-style') || q('#myBtn');
+      if (g) {
+        if (Math.abs(g.scrollTop - (g.scrollHeight - g.clientHeight)) > 15) jumpScrollToBottom(g);
+        const r = g.getBoundingClientRect ? g.getBoundingClientRect() : null;
+        if (r && r.height > 0 && r.bottom > window.innerHeight - 6) g.scrollIntoView({ block: 'end' });
+      }
+    } catch (e) {}
+  }
 
   // 返回 true=已翻完可前进;false=未完成/中途跳节(不要 advance)
   async function doCourseware() {
@@ -1988,25 +2130,32 @@
       setNote('课件已翻完 ' + (f ? f.cur + '/' + f.total : '') + ' 页', 'ok');
     }
 
-    // 3. 子帧/iframe 内部与宿主页面容器直接秒跳底部
+    // 3. 子帧/iframe 内部与宿主页面容器直接秒跳底部，并请求外层露出 iframe 底部以激活 IntersectionObserver
     if (sc) jumpScrollToBottom(sc);
     if (hsc) jumpScrollToBottom(hsc);
     jumpWindowToBottom();
     exposeImages(doc);
+    exposeGraphicBottom();
 
     // 4. 自动点击"完成学习"/"我已阅读"等确认按钮
     clickReadDoneBtns(doc);
     await sleep(300);
 
-    // 5. 等待左侧目录标记完成(出绿对勾,平台通常触底后 0.5~1.5s 打勾)
-    setNote('已翻到底部,等目录标记完成(对勾)…', 'busy');
-    for (let w = 0; w < 10 && STATE.running && currentNodeText() === startNode; w++) {
+    // 5. 等待左侧目录标记完成(普通文档/edm3 通常 0.5~2s 打勾;纯图文 graphic 需曝光底边约 1s~25s)
+    const curNodeEl = getCurrentNodeEl();
+    const curRef = curNodeEl ? nodeIconRef(curNodeEl) : '';
+    const isGraphic = /icon-catalog-graphic/i.test(curRef) && !nb && !q('iframe[src*="edm3client"]');
+    const maxWaitLoops = isGraphic ? 28 : 10;
+    const waitStepMs = isGraphic ? 1000 : 500;
+    for (let w = 0; w < maxWaitLoops && STATE.running && currentNodeText() === startNode; w++) {
       clickReadDoneBtns(doc);
       if (currentNodeDone()) break;
+      setNote(isGraphic ? `纯图文节,等平台记入完成(${w + 1}/${maxWaitLoops}s)…` : '已翻到底部,等目录标记完成(对勾)…', 'busy');
       // 只有在离底部超过15px时才补跳，已触底则绝不重复滚动，避免画面抖动
       if (sc && Math.abs(sc.scrollTop - (sc.scrollHeight - sc.clientHeight)) > 15) jumpScrollToBottom(sc);
       if (hsc && Math.abs(hsc.scrollTop - (hsc.scrollHeight - hsc.clientHeight)) > 15) jumpScrollToBottom(hsc);
-      await sleep(500);
+      if (isGraphic && w % 3 === 0) exposeGraphicBottom();
+      await sleep(waitStepMs);
     }
 
     setNote(currentNodeDone() ? '已完成 ✓ → 下一讲' : '已翻到底部 → 下一讲', 'ok');
@@ -2023,9 +2172,22 @@
       if (!vis(el) || el.children.length > 2) continue;
       const t = (el.innerText || el.textContent || '').replace(/\s+/g, ''); // 去空格:平台按钮常是"确 认""继 续学习"
       if (!/^(继续(学习|播放)?|我知道了|知道了|确定|确认|确认提交|好的|继续|是)$/.test(t)) continue;
-      let p = el, d = 0, inDialog = false;
-      while (p && d++ < 8) { if (/dialog|modal|popup|mask|messagebox|el-message|layer|confirm/i.test('' + (p.className || ''))) { inDialog = true; break; } p = p.parentElement; }
-      if (!inDialog) continue;
+      let p = el, d = 0, dialogBox = null;
+      while (p && d++ < 8) {
+        if (/dialog|modal|popup|mask|messagebox|el-message|layer|confirm/i.test('' + (p.className || '')) || (p.getAttribute && p.getAttribute('role') === 'dialog')) {
+          dialogBox = p; break;
+        }
+        p = p.parentElement;
+      }
+      if (!dialogBox) continue;
+      const dialogTxt = dialogBox.innerText || dialogBox.textContent || '';
+      // 80% 进度评价引导弹窗直接点「取消」关闭，不弹写评价窗打断刷课
+      if (/快来评价|学习进度已超过/.test(dialogTxt)) {
+        const cancelEl = qa('button,.btn,[class*="btn"],span,a,div', dialogBox).find((b) => vis(b) && b.children.length <= 2 && /^(取消|暂不|以后再说|关闭)$/.test((b.innerText || b.textContent || '').replace(/\s+/g, '')));
+        const cancelBtn = resolveDialogActionBtn(cancelEl);
+        if (cancelBtn) { STATE._lastAutoConfirmAt = now; clickReal(cancelBtn); return true; }
+        continue;
+      }
       const target = resolveDialogActionBtn(el);
       if (!target) continue;
       STATE._lastAutoConfirmAt = now;
@@ -2060,7 +2222,8 @@
       if (onExamInfoPage()) { if (CFG.autoFinalTest || isExamArmed()) handleExamInfo(); else setNote('结课考试入口 · 点「开始考试」即自动托管(进入/确认/答题/交卷)', 'busy'); return; } // 开新标签需用户真实点
       if (onExamResultPage()) { setNote('结课考试结果页 · 点「再考一次」即自动托管重考(进入/确认/答题/交卷全自动)', isExamArmed() ? 'ok' : 'busy'); return; } // 点再考一次→arm→新考试页自动托管
       const node = currentNodeText();
-      if (node !== STATE.curNode) { STATE.curNode = node; STATE._endAt = 0; STATE._nodeChangedAt = Date.now(); } // 节点变化(自动切换 or 用户手动跳节)→ 重置每节状态
+      if (node !== STATE.curNode) { STATE.curNode = node; STATE._endAt = 0; STATE._nodeChangedAt = Date.now(); STATE._courseDoneSentAt = 0; STATE._courseFinished = false; } // 节点变化(自动切换 or 用户手动跳节)→ 重置每节状态
+      if (STATE._courseFinished || (STATE._courseDoneSentAt && Date.now() - STATE._courseDoneSentAt < 8000)) return;
       const type = detectType();
       if (type === 'final') { setNote('结课测试默认不自动 → 暂停', 'busy'); stop(); return; }
       if (type === 'loading') { setNote('页面加载中…', 'busy'); return; }
@@ -2096,8 +2259,8 @@
     } catch (e) { log('progress err', e); }
     finally { STATE.busy = false; }
   }
-  function start() { STATE.userStopped = false; if (STATE.running) return; STATE.quizAbort = false; STATE.running = true; STATE.timer = setInterval(tick, 1000); setNote('运行中', 'ok'); setTimeout(tick, 50); }
-  function stop(keepNote) { STATE.userStopped = true; STATE.running = false; STATE.examRunning = false; STATE.quizAbort = true; if (STATE.timer) clearInterval(STATE.timer); STATE.timer = null; try { if (STATE._xhr) STATE._xhr.abort(); } catch (e) {} STATE._xhr = null; STATE.busy = false; if (keepNote) pushState(); else setNote('已暂停'); }
+  function start() { STATE.userStopped = false; if (STATE.running) return; STATE._courseFinished = false; STATE._courseDoneSentAt = 0; STATE._rescanSeen = {}; STATE.quizAbort = false; STATE.running = true; STATE.timer = setInterval(tick, 1000); setNote('运行中', 'ok'); setTimeout(tick, 50); }
+  function stop(keepNote) { STATE.userStopped = true; STATE.running = false; STATE.examRunning = false; STATE.quizAbort = true; STATE._autoResumeUntil = 0; if (loadBatch().active) setBatchActive(false); if (STATE.timer) clearInterval(STATE.timer); STATE.timer = null; try { if (STATE._xhr) STATE._xhr.abort(); } catch (e) {} STATE._xhr = null; STATE.busy = false; if (keepNote) pushState(); else setNote('已暂停'); }
 
   function getState() {
     const v = findVideos()[0];
@@ -2229,7 +2392,7 @@
     if (panel) return; injectCSS();
     panel = document.createElement('div'); panel.id = 'sxz-panel';
     panel.innerHTML = `
-      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.2.0'}</i></div></div>
+      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.0'}</i></div></div>
         <div class="tools"><div class="ic" id="sxz-minz" title="收起">${ic('min', 18)}</div></div></div>
       <div id="sxz-body">
         <div id="sxz-banner">${ic('key', 15)}<span>未配置 API Key,点此配置 API Key 与 Base URL</span></div>
@@ -2238,10 +2401,16 @@
         <div class="sxz-btns"><button class="sxz-btn sxz-btn-primary" id="sxz-toggle">${ic('play', 16)}<span>开始</span></button></div>
         ${configHTML()}
       </div>`;
-    const mount = () => document.body && document.body.appendChild(panel);
-    (document.body ? Promise.resolve() : new Promise((r) => document.addEventListener('DOMContentLoaded', r))).then(mount);
+    const mountAll = () => {
+      try {
+        if (typeof document === 'undefined' || !document || !document.body) return;
+        if (panel && !panel.isConnected) document.body.appendChild(panel);
+        if (fab && !fab.isConnected) document.body.appendChild(fab);
+      } catch (e) {}
+    };
     fab = document.createElement('div'); fab.id = 'sxz-fab'; fab.innerHTML = '<img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:18px;height:18px;border-radius:3px;vertical-align:middle;margin-right:6px;" alt="" /><span>桃课</span>';
-    (document.body ? Promise.resolve() : new Promise((r) => document.addEventListener('DOMContentLoaded', r))).then(() => document.body.appendChild(fab));
+    if (document.body) mountAll();
+    else document.addEventListener('DOMContentLoaded', mountAll, { once: true });
     fab.onclick = () => { fab.style.display = 'none'; panel.style.display = 'flex'; };
     bindPanel(); makeDraggable(panel, panel.querySelector('#sxz-head'));
     renderState(lastState || getState());
@@ -2360,25 +2529,157 @@
     document.addEventListener('mouseup', () => (d = false));
   }
   const TYPE_LABEL = { video: '视频', courseware: '课件', quiz: '测验', final: '结课测试', exam: '结课考试', loading: '加载中', unknown: '—' };
-  const toggleRun = () => sendCmd((lastState && lastState.running) ? 'stop' : 'start');
+  function hasExperBar() { return !!q('.exper-directory-wrapper .exper-directory-item'); }
+  function isCourseDetailsPage() { return /course-details/.test(location.hash + location.pathname) && !!q('.class-content-card .button-register'); }
+  function getCourseDetailsPending() {
+    return qa('.class-content-card').filter((c) => {
+      const pb = c.querySelector('[role="progressbar"]');
+      if (!pb) return false;
+      const val = +(pb.getAttribute('aria-valuenow') || 0);
+      return isNaN(val) || val < 100;
+    });
+  }
+  function parseUrlKeys(u) {
+    const out = [];
+    try {
+      const qStr = ('' + u).split('?')[1] || '';
+      const sp = new URLSearchParams(qStr.split('#')[0]);
+      if (sp.get('id')) out.push('id:' + sp.get('id'));
+      if (sp.get('courseId')) out.push('cid:' + sp.get('courseId'));
+    } catch (e) {}
+    return out;
+  }
+  function isExperItemDone(el, bDone) {
+    const title = ((el.querySelector('.items-intro, .course-name')?.innerText || el.querySelector('.items-intro, .course-name')?.textContent) || '').trim();
+    const pb = el.querySelector('[role="progressbar"]');
+    const prog = pb ? +(pb.getAttribute('aria-valuenow') || 0) : NaN;
+    if (!isNaN(prog) && prog >= 100) return true;
+    return !!(title && bDone && bDone['t:' + title]);
+  }
+  function captureOpenUrlAndGo(clickTarget, errMsg) {
+    let captured = null;
+    const origOpen = W.open, origWinOpen = window.open;
+    const trap = function (u) { if (u) captured = '' + u; return null; };
+    try { W.open = trap; } catch (e) {}
+    try { window.open = trap; } catch (e) {}
+    try { clickReal(clickTarget); }
+    finally {
+      try { W.open = origOpen; } catch (e) {}
+      try { window.open = origWinOpen; } catch (e) {}
+    }
+    if (!captured) {
+      if (errMsg) setPanelNote(errMsg, 'err');
+      return false;
+    }
+    try {
+      const target = new URL(captured, location.href);
+      const needReload = target.origin === location.origin && target.pathname === location.pathname && target.hash !== location.hash;
+      location.href = target.href;
+      if (needReload) setTimeout(() => { try { location.reload(); } catch (e) {} }, 60);
+      return true;
+    } catch (e) {
+      location.href = captured;
+      return true;
+    }
+  }
+  async function advanceExperCourse() {
+    if (STATE._switchingCourse) return false;
+    STATE._switchingCourse = true;
+    try {
+      const b = loadBatch();
+      if (!b.active) { setPanelNote('本门课程已全部完成 ✓', 'ok'); return false; }
+      const curItem = q('.exper-directory-item.bordered');
+      const curTitle = ((curItem?.querySelector('.items-intro')?.innerText || curItem?.querySelector('.items-intro')?.textContent) || '').trim();
+      markCourseDoneInBatch([...parseUrlKeys(location.href), curTitle ? ('t:' + curTitle) : '']);
+      const bDone = loadBatch().done || {};
+
+      const scanBar = async (fromCur) => {
+        for (let pageTry = 0; pageTry < 15; pageTry++) {
+          const items = qa('.exper-directory-item');
+          const activeIdx = items.findIndex((x) => x.classList.contains('bordered'));
+          const startIdx = (fromCur && pageTry === 0 && activeIdx >= 0) ? (activeIdx + 1) : 0;
+          for (let i = startIdx; i < items.length; i++) {
+            const it = items[i];
+            if (isExperItemDone(it, bDone)) continue;
+            const nextTitle = ((it.querySelector('.items-intro')?.innerText || it.querySelector('.items-intro')?.textContent) || '').trim() || '下一实验';
+            setPanelNote('本门完成 ✓ → 切换: ' + nextTitle, 'ok');
+            await sleep(800);
+            if (captureOpenUrlAndGo(it, '未能捕获下一门实验地址，请手动点击卡片切换')) return true;
+          }
+          const rightBtn = q('.exper-directory-wrapper .icon-right');
+          if (!rightBtn || rightBtn.classList.contains('icon-grey')) break;
+          rightBtn.click();
+          await sleep(320);
+        }
+        return false;
+      };
+
+      if (await scanBar(true)) return true;
+      // 回扫第 1 页起可能遗漏的未完成实验
+      for (let lTry = 0; lTry < 15; lTry++) {
+        const leftBtn = q('.exper-directory-wrapper .icon-left');
+        if (!leftBtn || leftBtn.classList.contains('icon-grey')) break;
+        leftBtn.click();
+        await sleep(220);
+      }
+      if (await scanBar(false)) return true;
+
+      STATE._autoResumeUntil = 0;
+      setBatchActive(false);
+      sendCmd('stop');
+      setPanelNote('全部实验课程已刷完 ✓', 'ok');
+      return false;
+    } finally {
+      STATE._switchingCourse = false;
+    }
+  }
+  function startFromCourseDetails() {
+    const pending = getCourseDetailsPending();
+    const targetCard = pending[0] || q('.class-content-card');
+    if (!targetCard) { setPanelNote('未找到可进入的课程卡片', 'err'); return false; }
+    const btn = qa('.button-register, button, div, span, a', targetCard).find((el) => /^去学习$/.test((el.innerText || el.textContent || '').trim()));
+    if (!btn) { setPanelNote('未找到卡片「去学习」按钮', 'err'); return false; }
+    setBatchActive(true);
+    setPanelNote('正在进入实验并开启连续自动刷课…', 'busy');
+    return captureOpenUrlAndGo(btn, '未能拦截卡片跳转链接，请手动点卡片「去学习」');
+  }
+  const toggleRun = () => {
+    if (isCourseDetailsPage() && !findCourseFrame()) { startFromCourseDetails(); return; }
+    if (lastState && lastState.running) {
+      STATE._autoResumeUntil = 0;
+      STATE._userPausedOnPage = true;
+      setBatchActive(false);
+      sendCmd('stop');
+    } else {
+      STATE._userPausedOnPage = false;
+      if (hasExperBar()) setBatchActive(true);
+      sendCmd('start');
+    }
+  };
   function setPanelNote(t, kind) { lastState = Object.assign({}, lastState || getState(), { note: t, noteKind: kind || '' }); renderState(lastState); }
   function renderState(s) {
     if (!panel || !s) return; lastState = s;
-    const tg = panel.querySelector('#sxz-toggle'); if (tg) tg.innerHTML = (s.running ? ic('pause', 16) : ic('play', 16)) + `<span>${s.running ? '暂停' : '开始'}</span>`;
+    const onListPage = isCourseDetailsPage() && !findCourseFrame();
+    const pendingList = onListPage ? getCourseDetailsPending() : [];
+    const tg = panel.querySelector('#sxz-toggle');
+    if (tg) {
+      if (onListPage) tg.innerHTML = ic('play', 16) + `<span>${pendingList.length ? '开始连刷 (' + pendingList.length + ')' : '进入实验'}</span>`;
+      else tg.innerHTML = (s.running ? ic('pause', 16) : ic('play', 16)) + `<span>${s.running ? '暂停' : '开始'}</span>`;
+    }
     const dot = s.running ? '#0f7b6c' : '#9b9a97';
     const keyMark = s.hasKey ? `<span style="color:var(--sxz-accent)">${ic('key', 14)}</span>` : `<span style="color:var(--sxz-err-fg)">${ic('x', 14)}</span>`;
     const meta = panel.querySelector('#sxz-meta');
     if (meta) meta.innerHTML = [
-      ['当前', (s.node || '—'), 'class="v"'],
+      ['当前', onListPage ? `班级实验列表 (待学 ${pendingList.length} 门)` : (s.node || '—'), 'class="v"'],
       ['AI', `${s.model || '—'} ${keyMark}`, 'class="v clickable" data-act="cfg" title="点击配置 AI"'],
     ].map(([k, val, attr]) => `<div class="k">${k}</div><div ${attr}>${val}</div>`).join('');
     const st = panel.querySelector('#sxz-status');
     if (st) {
-      st.className = s.noteKind || '';
+      st.className = onListPage ? (pendingList.length ? 'busy' : 'ok') : (s.noteKind || '');
       const tLabel = TYPE_LABEL[s.type];
-      const stateTitle = s.running ? ('运行中' + (tLabel && tLabel !== '—' ? ' · ' + tLabel : '')) : '已暂停';
-      const headLead = s.busy ? '<span class="sxz-spin"></span>' : `<span class="sxz-dot" style="background:${dot}"></span>`;
-      const rawNote = (s.note || '').trim();
+      const stateTitle = onListPage ? (pendingList.length ? '班级列表就绪' : '全部实验已完成') : (s.running ? ('运行中' + (tLabel && tLabel !== '—' ? ' · ' + tLabel : '')) : '已暂停');
+      const headLead = s.busy ? '<span class="sxz-spin"></span>' : `<span class="sxz-dot" style="background:${onListPage ? '#0f7b6c' : dot}"></span>`;
+      const rawNote = onListPage ? (pendingList.length ? '点击下方按钮自动进入并连刷全部未完成实验课' : '所有实验课已达 100%') : (s.note || '').trim();
       const isRedundant = !rawNote || rawNote === '待机' || rawNote === '已暂停' || rawNote === '运行中';
       const safeNote = rawNote.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
       st.innerHTML = `<div class="tk-st-head">${headLead}<span>${stateTitle}</span></div>` + (isRedundant ? '' : `<div class="tk-st-sub">${safeNote}</div>`);
@@ -2390,7 +2691,7 @@
   /* ============================================================ *
    *  控制台 API
    * ============================================================ */
-  W.__TAOKE = W.__SXZ = { start, stop, next: advance, solveQuiz, solveExam, onExamPage, KA, autoEvaluate, autoConfirm, evalPop: findEvalPopup, netHeartbeat, examRemainSec, examAnswered, readQuestion, detectType, currentNodeText, getCurrentNodeEl, findVideos, seekToNearEnd, clickReal, findPlatformNextBtn, fillGapInput, getState, cfg: CFG, state: STATE };
+  W.__TAOKE = W.__SXZ = { start, stop, next: advance, solveQuiz, solveExam, onExamPage, KA, autoEvaluate, autoConfirm, evalPop: findEvalPopup, netHeartbeat, examRemainSec, examAnswered, readQuestion, detectType, currentNodeText, getCurrentNodeEl, isFolderNode, expandAllFolders, hasExperBar, isCourseDetailsPage, advanceExperCourse, loadBatch, setBatchActive, findVideos, seekToNearEnd, clickReal, findPlatformNextBtn, fillGapInput, getState, cfg: CFG, state: STATE };
 
   /* ============================================================ *
    *  启动 / 角色分发
@@ -2403,27 +2704,93 @@
     window.addEventListener('message', (e) => { const d = e.data; if (d && (d.__taoke === 'cmd' || d.__sxz === 'cmd')) handleCmd(d.cmd); });
     installKeepAlive(); // 引擎帧装保活(网络心跳/Worker/WebAudio/合成事件,独立于 tick)
     installExamArm(); // 监听"开始考试/再考一次"真实点击 → 托管考试(无需先开设置)
+    const tryAutoResumeChild = () => {
+      if (!IS_TOP && !STATE.running && !STATE.userStopped && !STATE._autoStartedOnPage && !STATE._courseFinished && hasLearnUI() && loadBatch().active) {
+        STATE._autoStartedOnPage = true;
+        start();
+      }
+    };
     if (IS_TOP || hasLearnUI()) pushState();
-    setInterval(() => { if (!STATE.running && (IS_TOP || hasLearnUI())) pushState(); }, 1500); // 仅真实学习帧上报待机状态，防空白辅助帧覆盖面板
+    tryAutoResumeChild();
+    setInterval(() => {
+      tryAutoResumeChild();
+      if (!STATE.running && (IS_TOP || hasLearnUI())) pushState();
+    }, 1500); // 仅真实学习帧上报待机状态，防空白辅助帧覆盖面板
     // 考试相关页(examContent/examInfo/examResult)自动开跑引擎:点「开始考试/再考一次」后无需手动点运行即全自动托管(进入/确认/答题/交卷由 progress 内部 arm 门控)
     setInterval(() => { try { if (!STATE.running && !STATE.userStopped && /\/(examContent|examInfo|examResult)\b/.test(location.pathname)) start(); } catch (e) {} }, 1500);
     log('引擎已就绪 @', location.href.slice(0, 70));
   }
   // UI 角色:顶层窗口
   function startUI() {
-    window.addEventListener('message', (e) => { const d = e.data; if (d && (d.__taoke === 'state' || d.__sxz === 'state')) renderState(d.s); });
-    let tries = 0;
-    const t = setInterval(() => {
-      if (panel) { clearInterval(t); return; }
+    let lastDetailsKey = '';
+    const tryMount = () => {
+      if (panel) return true;
       const hasFrame = !!findCourseFrame();
-      if (hasFrame || engineLocal || (IS_SHIXIZHI && hasLearnUI())) {
-        clearInterval(t); buildPanel();
-        if (typeof GM_registerMenuCommand !== 'undefined') {
-          GM_registerMenuCommand('开始/暂停桃课', toggleRun);
+      const onDetails = isCourseDetailsPage();
+      if (!(hasFrame || engineLocal || (IS_SHIXIZHI && hasLearnUI()) || onDetails)) return false;
+      buildPanel();
+      if (typeof GM_registerMenuCommand !== 'undefined') GM_registerMenuCommand('开始/暂停桃课', toggleRun);
+      if (hasFrame && hasExperBar() && loadBatch().active && !STATE._userPausedOnPage) {
+        STATE._autoResumeUntil = Date.now() + 180000;
+        setTimeout(() => { if (STATE._autoResumeUntil && !STATE._userPausedOnPage) { STATE._lastAutoStartSentAt = Date.now(); sendCmd('start'); } }, 900);
+      }
+      log('UI 面板已就绪(顶层) @', location.href.slice(0, 70));
+      return true;
+    };
+    const ensureFrameBottomVisible = () => {
+      try {
+        if (engineLocal) return;
+        const f = findCourseFrame();
+        if (!f) return;
+        const r = f.getBoundingClientRect();
+        if (r && r.height > 0 && r.bottom > window.innerHeight - 12) {
+          const curY = window.scrollY || document.documentElement.scrollTop || 0;
+          window.scrollTo({ top: Math.max(0, curY + (r.bottom - window.innerHeight) + 24), behavior: 'instant' });
         }
-        log('UI 面板已就绪(顶层) @', location.href.slice(0, 70));
-      } else if (++tries > 60) { clearInterval(t); }
-    }, 700);
+      } catch (e) {}
+    };
+    window.addEventListener('message', (e) => {
+      const d = e.data;
+      if (!d) return;
+      if (d.__taoke === 'state' || d.__sxz === 'state') {
+        if (d.s && !d.s.running) {
+          if (loadBatch().active && hasExperBar() && !STATE._userPausedOnPage) {
+            if (!STATE._autoResumeUntil && !STATE._autoResumedThisPage) STATE._autoResumeUntil = Date.now() + 180000;
+            if (STATE._autoResumeUntil && Date.now() < STATE._autoResumeUntil && Date.now() - (STATE._lastAutoStartSentAt || 0) >= 1200) {
+              STATE._lastAutoStartSentAt = Date.now();
+              sendCmd('start');
+            }
+          }
+        } else if (d.s && d.s.running) {
+          STATE._autoResumeUntil = 0;
+          STATE._autoResumedThisPage = true;
+          if (d.s.type === 'courseware') ensureFrameBottomVisible();
+        }
+        renderState(d.s);
+      } else if (d.__taoke === 'scrollHost' || d.__sxz === 'scrollHost') {
+        ensureFrameBottomVisible();
+      } else if (d.__taoke === 'courseDone' || d.__sxz === 'courseDone') {
+        if (hasExperBar()) advanceExperCourse();
+        else setPanelNote('本课程所有小节已完成 ✓', 'ok');
+      }
+    });
+    window.addEventListener('hashchange', () => {
+      lastDetailsKey = '';
+      if (panel) renderState(lastState || getState());
+      else { tryMount(); setTimeout(tryMount, 500); setTimeout(tryMount, 1400); }
+    });
+    if (!tryMount()) {
+      let tries = 0;
+      const t = setInterval(() => { if (tryMount() || ++tries > 60) clearInterval(t); }, 700);
+    }
+    setInterval(() => {
+      if (!panel || !isCourseDetailsPage() || findCourseFrame()) return;
+      const key = qa('.class-content-card').length + ':' + getCourseDetailsPending().length + ':' + location.hash;
+      if (key !== lastDetailsKey) {
+        lastDetailsKey = key;
+        renderState(lastState || getState());
+      }
+    }, 1500);
   }
 
     function runViewerAutoLast() {
