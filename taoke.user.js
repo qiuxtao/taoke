@@ -1,9 +1,11 @@
 // ==UserScript==
 // @name         桃课
 // @namespace    https://github.com/qiuxtao/taoke
-// @version      1.3.1
-// @description  华为实习之全自动刷课助手：视频秒过(直跳结尾/静音/倍速)+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验(单选/多选/判断/填空全自动 AI答题 GPT5.5/DeepSeek 可切,题库优先+AI兜底)+自动下一讲。
+// @version      1.3.2
+// @description  华为实习之全自动刷课助手：视频秒过(直跳结尾/静音/倍速)+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验与结课考试(单选/多选/判断/填空全自动,本地+私有云题库优先+OpenAI兼容模型兜底)+自动下一讲。
 // @author       qiuxtao
+// @updateURL    https://raw.githubusercontent.com/qiuxtao/taoke/main/taoke.user.js
+// @downloadURL  https://raw.githubusercontent.com/qiuxtao/taoke/main/taoke.user.js
 // @match        https://talent.shixizhi.huawei.com/*
 // @match        https://*.shixizhi.huawei.com/*
 // @match        https://e.huawei.com/*
@@ -2934,7 +2936,7 @@
     if (panel) return; injectCSS();
     panel = document.createElement('div'); panel.id = 'sxz-panel';
     panel.innerHTML = `
-      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.1'}</i></div></div>
+      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.2'}</i></div></div>
         <div class="tools"><div class="ic" id="sxz-minz" title="收起">${ic('min', 18)}</div></div></div>
       <div id="sxz-body">
         <div id="sxz-banner">${ic('key', 15)}<span>未配置 API Key,点此配置 API Key 与 Base URL</span></div>

@@ -6,7 +6,7 @@
 
 > 极简 · 纯净 · 极速。默认全功能自动开启：视频秒过 + 课件图文秒过 + 随堂测验 AI 答题 + 自动连播
 
-[![Version](https://img.shields.io/badge/版本-v1.3.1-2563eb?style=flat-square)](#)
+[![Version](https://img.shields.io/badge/版本-v1.3.2-2563eb?style=flat-square)](#)
 [![License](https://img.shields.io/badge/许可证-MIT-475569?style=flat-square)](#)
 [![JavaScript](https://img.shields.io/badge/JavaScript-ES2022-F7DF1E?style=flat-square&logo=javascript&logoColor=black)](#)
 
@@ -37,7 +37,8 @@
 
 ### 1. 安装脚本
 1. 在浏览器安装 **Tampermonkey**（油猴）或 **ScriptCat**（脚本猫）；
-2. 新建用户脚本，复制本仓库中的 [`taoke.user.js`](./taoke.user.js) 全部内容并保存。
+2. **在线安装（支持自动检查更新）**：直接打开 [`taoke.user.js` 安装直链](https://raw.githubusercontent.com/qiuxtao/taoke/main/taoke.user.js) 确认安装（或复制该链接到油猴「实用工具 → 从 URL 安装」）；
+3. **离线安装**：新建用户脚本，复制本仓库中的 [`taoke.user.js`](./taoke.user.js) 全部内容并保存。
 
 ### 2. 配置 AI 答题（可选）
 若需要随堂测验自动答题：
