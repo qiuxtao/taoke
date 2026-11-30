@@ -2,7 +2,7 @@
 // @name         桃课
 // @namespace    https://github.com/qiuxtao/taoke
 // @version      1.3.1
-// @description  华为实习之全自动刷课助手：视频秒过(直跳结尾/静音/倍速)+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验(单选/多选/判断/填空全自动 AI答题 GPT5.5/DeepSeek 可切,题库优先+AI兜底)+自动下一讲。
+// @description  华为实习之全自动刷课助手：视频 1 倍速播放（播完再切换）+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验(单选/多选/判断/填空全自动 AI答题 GPT5.5/DeepSeek 可切,题库优先+AI兜底)+自动下一讲。
 // @author       qiuxtao
 // @match        https://talent.shixizhi.huawei.com/*
 // @match        https://*.shixizhi.huawei.com/*
@@ -27,8 +27,8 @@
 
   /* ===================== 配置(GM 跨帧共享) ===================== */
   const MODELS_CACHE_K = 'sxz_models_cache';
-  const LOCKED_CFG = { videoFast: true, autoNext: true, quizAuto: true, autoFinalTest: true, mute: true, quizRetryMax: 1, answerSource: 'ai_bank' };
-  const DEF = Object.assign({ provider: 'custom', keys: {}, baseURL: '', model: '', customExtraBody: '', bankURL: '', bankToken: '', rate: 1, antiIdle: true }, LOCKED_CFG);
+  const LOCKED_CFG = { videoFast: false, rate: 1, autoNext: true, quizAuto: true, autoFinalTest: true, mute: false, quizRetryMax: 1, answerSource: 'ai_bank' };
+  const DEF = Object.assign({ provider: 'custom', keys: {}, baseURL: '', model: '', customExtraBody: '', bankURL: '', bankToken: '', antiIdle: true }, LOCKED_CFG);
   const K = 'taoke_cfg_v2'; function getStoredRaw(k, fb) { try { return GM_getValue(k, GM_getValue('sxz_' + k.replace('taoke_', ''), fb)); } catch(e) { return fb; } }
   function loadCfg() { try { return Object.assign({}, DEF, JSON.parse(getStoredRaw(K, '{}')), LOCKED_CFG); } catch (e) { return Object.assign({}, DEF); } }
   function saveCfg() { GM_setValue(K, JSON.stringify(CFG)); }
@@ -739,30 +739,12 @@
     const score = (v) => (!isElHidden(v) ? 4 : 0) + (vis(v) ? 2 : 0) + (v.duration && isFinite(v.duration) && v.duration > 0 ? 2 : 0) + (v.readyState > 0 ? 1 : 0);
     return list.sort((a, b) => score(b) - score(a));
   }
-  const _seekAt = new WeakMap();
-  function seekToNearEnd(v) {
-    if (!v || !CFG.videoFast) return false;
-    const dur = v.duration;
-    if (!dur || !isFinite(dur) || dur <= 1 || v.readyState < 1 || v.seeking) return false;
-    if (v.currentTime >= dur - 1.5) return false;
-    const now = Date.now(), last = _seekAt.get(v) || 0;
-    if (now - last < 3000) return false; // 留足缓冲时间，防止每秒重复 seek 打断播放器加载流
-    _seekAt.set(v, now);
-    try {
-      v.currentTime = Math.max(0, dur - 0.5);
-      v.dispatchEvent(new Event('timeupdate'));
-      v.dispatchEvent(new Event('seeked'));
-      return true;
-    } catch (e) { return false; }
-  }
-  function driveVideo(v) {
-    if (CFG.mute) v.muted = true;
-    if (CFG.videoFast) {
-      seekToNearEnd(v);
-    } else if (Math.abs(v.playbackRate - CFG.rate) > 0.01) {
-      try { v.playbackRate = CFG.rate; } catch (e) {}
+  function driveVideo(video) {
+    if (video.defaultPlaybackRate !== 1) video.defaultPlaybackRate = 1;
+    if (video.playbackRate !== 1) video.playbackRate = 1;
+    if (video.paused && !video.ended && video.readyState >= 2) {
+      video.play()?.catch(() => {});
     }
-    if (v.paused && !v.ended && v.readyState >= 2) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
   }
 
   function getCurrentNodeEl() {
@@ -2727,7 +2709,7 @@
   /* ---------- 引擎主循环 ---------- */
   function tick() {
     if (!STATE.running) return;
-    try { findVideos().forEach(driveVideo); poke(); if (!autoEvaluate() && !STATE._submitting) autoConfirm(); if (!STATE.busy) progress(); } catch (e) { log('tick err', e); }
+    try { poke(); if (!autoEvaluate() && !STATE._submitting) autoConfirm(); if (!STATE.busy) progress(); } catch (e) { log('tick err', e); }
     pushState();
   }
   async function progress() {
@@ -2771,25 +2753,42 @@
       if (type === 'loading') { setNote('页面加载中…', 'busy'); return; }
       // 不再用中央"就绪门槛"(它会卡在"加载中");改为各处理器内部自行等加载,未就绪下一拍重试。
       if (type === 'video') {
-        const v = findVideos()[0];
-        if (!v) { setNote('视频加载中…', 'busy'); return; } // 等 video 出现,下一拍重试
-        const dur = v.duration;
-        if (!dur || !isFinite(dur) || dur <= 0) { setNote('视频加载中…', 'busy'); return; }
-        if (Date.now() - Math.max(STATE._nodeChangedAt || 0, STATE._lastAdvanceAt || 0) < 2000 && (v.ended || v.currentTime >= dur - 0.6)) {
-          setNote('切换新小节，等待播放器复位…', 'busy');
+        const video = findVideos()[0];
+        if (!video || !Number.isFinite(video.duration) || video.duration <= 0) {
+          setNote('视频加载中…', 'busy');
           return;
         }
-        if (CFG.videoFast) {
-          seekToNearEnd(v);
-          if (v.paused && !v.ended && v.readyState >= 2) { const p = v.play(); if (p && p.catch) p.catch(() => {}); }
+
+        if (Date.now() - Math.max(STATE._nodeChangedAt || 0, STATE._lastAdvanceAt || 0) < 2000) {
+          setNote('等待播放器就绪…', 'busy');
+          return;
         }
+
+        const source = video.currentSrc || video.src;
+        if (!video.ended) {
+          STATE._videoSession = { node, video, source };
+          STATE._endAt = 0;
+          driveVideo(video);
+          setNote(video.paused ? '视频已就绪，可点击播放' : '视频 1 倍速播放中…', 'busy');
+          return;
+        }
+
+        const session = STATE._videoSession;
+        // 播放器可能在切换小节时短暂保留上一讲的 ended 状态。
+        if (!session || session.node !== node || session.video !== video || session.source !== source) {
+          setNote('等待当前小节的视频播放…', 'busy');
+          return;
+        }
+
         if (CFG.autoNext) {
-          const atEnd = v.ended || (dur && isFinite(dur) && v.currentTime >= dur - 0.6); // 播到真正结束
-          if (atEnd) {
-            if (!STATE._endAt) { STATE._endAt = Date.now(); setNote('视频播完,等目录标记完成(对勾)…', 'busy'); }
-            if (currentNodeDone()) { STATE._endAt = 0; setNote('已完成 ✓ → 下一讲', 'ok'); await advance(); }            // 真出对勾才切
-            else if (Date.now() - STATE._endAt > 8000) { STATE._endAt = 0; setNote('已播完 → 下一讲'); await advance(); } // 兜底最多等8s
-          } else { STATE._endAt = 0; setNote(CFG.videoFast ? '视频秒过:已拖至结尾…' : '视频播放中…', 'busy'); }
+          if (!STATE._endAt) STATE._endAt = Date.now();
+          if (currentNodeDone() || Date.now() - STATE._endAt > 8000) {
+            STATE._endAt = 0;
+            setNote('已自然播完 → 下一讲', 'ok');
+            await advance();
+          } else {
+            setNote('视频已播完，等待目录绿勾…', 'busy');
+          }
         }
       } else if (type === 'courseware') {
         const done = await doCourseware();
@@ -3233,7 +3232,7 @@
   /* ============================================================ *
    *  控制台 API
    * ============================================================ */
-  W.__TAOKE = W.__SXZ = { start, stop, next: advance, solveQuiz, solveExam, onExamPage, KA, autoEvaluate, autoConfirm, evalPop: findEvalPopup, netHeartbeat, examRemainSec, examAnswered, readQuestion, detectType, currentNodeText, getCurrentNodeEl, isFolderNode, expandAllFolders, hasExperBar, isCourseDetailsPage, advanceExperCourse, loadBatch, setBatchActive, findVideos, seekToNearEnd, clickReal, findPlatformNextBtn, fillGapInput, getState, knownSet, knownGet, knownGetCandidates, repairLocalBank: repairKnownBankStems, repairRemoteBank: bankRepairRemoteStems, bankRemoteAddBatch, bankRemoteSearchAll, cleanQuestionStem, answerTextsSig, extractVerifiedExamItems, maybeHarvestExam, cfg: CFG, state: STATE };
+  W.__TAOKE = W.__SXZ = { start, stop, next: advance, solveQuiz, solveExam, onExamPage, KA, autoEvaluate, autoConfirm, evalPop: findEvalPopup, netHeartbeat, examRemainSec, examAnswered, readQuestion, detectType, currentNodeText, getCurrentNodeEl, isFolderNode, expandAllFolders, hasExperBar, isCourseDetailsPage, advanceExperCourse, loadBatch, setBatchActive, findVideos, clickReal, findPlatformNextBtn, fillGapInput, getState, knownSet, knownGet, knownGetCandidates, repairLocalBank: repairKnownBankStems, repairRemoteBank: bankRepairRemoteStems, bankRemoteAddBatch, bankRemoteSearchAll, cleanQuestionStem, answerTextsSig, extractVerifiedExamItems, maybeHarvestExam, cfg: CFG, state: STATE };
 
   /* ============================================================ *
    *  启动 / 角色分发
