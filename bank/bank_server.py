@@ -26,16 +26,32 @@ _PUNCT = re.compile(r"[\s　 ,.;:!?，。、；：！？（）()\[\]【】{}<>�
 _HTML_TAG = re.compile(r"<[^>]+>")
 _PREFIX_NUM = re.compile(r"^\s*(?:\d{1,3}\s*(?:[、．]|\.(?!\d))\s*|[、．,，]+\s*)+")
 _TAIL_QTYPE = re.compile(r"[（(]\s*(?:单选题|多选题|判断题|填空题)\s*[）)]")
+_PUNCT_SPACE = re.compile(r"\s+([。？！；：，、])")
+_MULTI_UNDERSCORE = re.compile(r"_{2,}")
+_TAIL_PUNCT_PAREN = re.compile(r"([。？！.?!])\s*(?:（\s*）|\(\s*\))\s*$")
+_TAIL_SPACE_PAREN = re.compile(r"\s*(?:（\s*）|\(\s+\))\s*$")
+_TAIL_CJK_PAREN = re.compile(r"([\u4e00-\u9fa5])\s*\(\s*\)\s*$")
+_JUDGE_TRUE = re.compile(r"^(?:正确|对|√)$", re.I)
+_JUDGE_FALSE = re.compile(r"^(?:错误|错|×)$", re.I)
 
 
 def clean_stem_text(s):
-    """清理题干中的 HTML 标签、随机题号前缀与尾缀题型标记，对齐前端提纯结果。"""
+    """清理题干中的 HTML 标签、随机题号前缀、冗余尾括号与标点空白，对齐前端提纯结果。"""
     txt = str(s or "")
     txt = _HTML_TAG.sub(" ", txt).replace("&nbsp;", " ")
     txt = _TAIL_QTYPE.sub(" ", txt)
     txt = re.sub(r"\s+", " ", txt).strip()
     txt = _PREFIX_NUM.sub("", txt).strip()
-    return txt[:1000]
+    txt = _PUNCT_SPACE.sub(r"\1", txt)
+    txt = _MULTI_UNDERSCORE.sub("___", txt)
+    txt = _TAIL_PUNCT_PAREN.sub(r"\1", txt).strip()
+    if "___" in txt:
+        txt = _TAIL_SPACE_PAREN.sub("", txt)
+        txt = _TAIL_CJK_PAREN.sub(r"\1", txt)
+    else:
+        txt = _TAIL_SPACE_PAREN.sub("（ ）", txt)
+        txt = _TAIL_CJK_PAREN.sub(r"\1（ ）", txt)
+    return txt.strip()[:1000]
 
 
 def norm(s):
@@ -185,18 +201,44 @@ def search(q, qtype=None):
     return _row_out(rows[0], candidates=candidates)
 
 
+def _normalize_texts(qt, texts):
+    clean = [("" + str(t)).strip()[:500] for t in (texts or []) if str(t).strip()]
+    if qt == "判断题" and len(clean) == 1:
+        if _JUDGE_TRUE.match(clean[0]):
+            clean = ["正确"]
+        elif _JUDGE_FALSE.match(clean[0]):
+            clean = ["错误"]
+    return clean
+
+
+def _is_valid_entry(clean_stem, ns, qt, clean_texts, key):
+    """校验题型与答案个数结构一致性，拦截单选多答案、残缺多选及空位不匹配填空。"""
+    if len(ns) < 4 or not clean_texts or not key:
+        return False
+    if qt == "判断题":
+        return len(clean_texts) == 1 and clean_texts[0] in ("正确", "错误")
+    if qt == "单选题":
+        return len(clean_texts) == 1
+    if qt == "多选题":
+        return len(clean_texts) >= 2
+    if qt == "填空题":
+        blanks = clean_stem.count("___")
+        return blanks == 0 or len(clean_texts) == blanks
+    return True
+
+
 def _prepare_entry(stem, qtype, texts):
     """统一清洗单条题目并生成 (clean_stem, stem_norm, qtype_norm, clean_texts, ans_key)。"""
     clean_stem = clean_stem_text(stem)
     ns = norm(clean_stem)
     qt = norm_qtype(qtype)[:40]
-    clean_texts = [("" + str(t)).strip()[:500] for t in (texts or []) if str(t).strip()]
+    clean_texts = _normalize_texts(qt, texts)
     key = ans_key(clean_texts, qt)
     return clean_stem, ns, qt, clean_texts, key
 
 
 def _add_prepared_locked(c, clean_stem, ns, qt, clean_texts, key):
-    if len(ns) < 4 or not clean_texts or not key:
+    if not _is_valid_entry(clean_stem, ns, qt, clean_texts, key):
         return None, False
     existed = c.execute(
         "SELECT id, votes FROM answers WHERE stem_norm=? AND ans_key=?",
@@ -253,9 +295,10 @@ def migrate_clean_stems(conn):
 
 def add_item(stem, qtype, texts):
     """写入或票数+1一条题目记录。"""
-    clean_stem, ns, qt, clean_texts, key = _prepare_entry(stem, qtype, texts)
-    if len(ns) < 4 or not clean_texts or not key:
+    entry = _prepare_entry(stem, qtype, texts)
+    if not _is_valid_entry(*entry):
         return None
+    clean_stem, ns, qt, clean_texts, key = entry
     with _LOCK, db() as c:
         votes, inserted = _add_prepared_locked(c, clean_stem, ns, qt, clean_texts, key)
         c.commit()
@@ -275,9 +318,9 @@ def add_batch_detail(items):
         if texts is None and it.get("answer_texts") is not None:
             texts = it.get("answer_texts")
         entry = _prepare_entry(it.get("stem", ""), it.get("qtype", ""), texts or [])
-        _, ns, _, clean_texts, key = entry
-        if len(ns) < 4 or not clean_texts or not key:
+        if not _is_valid_entry(*entry):
             continue
+        _, ns, _, clean_texts, key = entry
         sig = (ns, key)
         if sig in seen:
             deduped += 1

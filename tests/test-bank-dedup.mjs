@@ -517,7 +517,7 @@ test('readQuestion & cleanQuestionStem：游离DOM块级分隔防已答粘连、
         </div>
       </div>`;
     const q1 = api.readQuestion();
-    assert.equal(q1.stem, '数据链路层负责将分组报文从源主机发送到目的主机 。');
+    assert.equal(q1.stem, '数据链路层负责将分组报文从源主机发送到目的主机。');
 
     // 2. 无 .subtitle_index/.ks-title/.main-title 的简化 DOM，仍依靠块级边界分隔避免 11/11 + 1、 粘连且保护 802.11n 正文
     root.innerHTML = `
@@ -530,11 +530,82 @@ test('readQuestion & cleanQuestionStem：游离DOM块级分隔防已答粘连、
     const q2 = api.readQuestion();
     assert.equal(q2.stem, '802.11n 工作在以下哪组频段？');
 
-    assert.equal(api.cleanQuestionStem('、数据链路层负责将分组报文从源主机发送到目的主机 。'), '数据链路层负责将分组报文从源主机发送到目的主机 。');
+    assert.equal(api.cleanQuestionStem('、数据链路层负责将分组报文从源主机发送到目的主机 。( )'), '数据链路层负责将分组报文从源主机发送到目的主机。');
+    assert.equal(api.cleanQuestionStem('、以下说法正确的是？（ ）'), '以下说法正确的是？');
+    assert.equal(api.cleanQuestionStem('其作用可能是( )'), '其作用可能是（ ）');
+    assert.equal(api.cleanQuestionStem('以下对encode()函数作用描述正确的是？（ ）'), '以下对encode()函数作用描述正确的是？');
+    assert.equal(api.cleanQuestionStem('关于 encode()'), '关于 encode()');
+    assert.equal(api.cleanQuestionStem('、VRP 其中______级用户可使用命令等。（ ）'), 'VRP 其中___级用户可使用命令等。');
+    assert.equal(api.cleanQuestionStem('基本ACL的编号范围是___，高级ACL的编号范围是___。（ ）'), '基本ACL的编号范围是___，高级ACL的编号范围是___。');
     assert.equal(api.cleanQuestionStem('1、192.168.1.1 属于哪类地址？'), '192.168.1.1 属于哪类地址？');
     assert.equal(api.cleanQuestionStem('12. 802.1Q 标签占多少字节？'), '802.1Q 标签占多少字节？');
   } finally {
     env.cleanup();
+  }
+});
+
+test('题型与答案结构校验 + 防老客户端脏题干倒灌覆写', async () => {
+  const env = loadTaokeEnv();
+  try {
+    const { api } = env;
+    // 1. 客户端拦截不合规入库：单选题多答案、多选题仅1个答案、判断题非标准值、填空题空位数不匹配
+    assert.equal(api.knownSet('单选不可存两项？', '单选题', ['选项A', '选项B']), false);
+    assert.equal(api.knownSet('多选不可只存一项？', '多选题', ['仅一项']), false);
+    assert.equal(api.knownSet('判断仅限对错？', '判断题', ['不确定']), false);
+    assert.equal(api.knownSet('填空题___与___共两空。', '填空题', ['只填一个']), false);
+    assert.equal(api.knownSet('TCP 提供可靠传输。', '判断题', ['对']), true);
+    assert.deepEqual(Array.from(api.knownGet('TCP 提供可靠传输')), ['正确']);
+  } finally {
+    env.cleanup();
+  }
+
+  // 2. 服务端结构拦截 + 即使收到带「、」和「 。( )」的旧端 merge 请求也绝不污染已清洗 stem
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'taoke-guard-srv-'));
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const proc = spawn('python', ['-u', SERVER_PATH], {
+    env: { ...process.env, BANK_PORT: String(port), BANK_DB: path.join(tmpDir, 'bank.db'), BANK_TOKEN: '' },
+    stdio: 'ignore',
+  });
+  try {
+    await waitForHealth(baseUrl);
+    const res = await (await fetch(baseUrl + '/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { stem: '以下关于CHAP认证过程的描述，正确的是？', qtype: '单选题', texts: ['选项1', '选项2'] },
+          { stem: '以下关于AAA授权方式的描述，正确的有？', qtype: '多选题', texts: ['只有1项'] },
+          { stem: '两空题目___与___。', qtype: '填空题', texts: ['缺第二空'] },
+          { stem: '、数据链路层负责将分组报文从源主机发送到目的主机 。( )', qtype: '判断题', texts: ['错误'] },
+          { stem: '、VRP______级用户命令。（ ）', qtype: '填空题', texts: ['管理'] },
+        ],
+      }),
+    })).json();
+    assert.equal(res.inserted, 2, '服务端应只接收合规的 2 条，拦截 3 条结构异常数据');
+
+    // 老客户端再次以脏前缀提交合并
+    const resDirtyMerge = await (await fetch(baseUrl + '/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [
+          { stem: '、数据链路层负责将分组报文从源主机发送到目的主机 。( )', qtype: '判断题', texts: ['错误'] },
+        ],
+      }),
+    })).json();
+    assert.equal(resDirtyMerge.merged, 1);
+
+    const exp = await (await fetch(baseUrl + '/export')).json();
+    const link = exp.items.find((x) => x.stem.includes('数据链路层'));
+    const vrp = exp.items.find((x) => x.stem.includes('VRP'));
+    assert.equal(link.stem, '数据链路层负责将分组报文从源主机发送到目的主机。');
+    assert.equal(vrp.stem, 'VRP___级用户命令。');
+    assert.equal(link.votes, 2);
+  } finally {
+    try { proc.kill(); } catch (e) {}
+    await new Promise((r) => setTimeout(r, 200));
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
   }
 });
 
@@ -565,7 +636,7 @@ test('历史脏题干自动迁移：本地 repairKnownBankStems 与服务端 mig
   const env = loadTaokeEnv({ store });
   try {
     const saved = JSON.parse(store.get('taoke_known_v1'));
-    assert.equal(saved['数据链路层负责将分组报文从源主机发送到目的主机'].stem, '数据链路层负责将分组报文从源主机发送到目的主机 。');
+    assert.equal(saved['数据链路层负责将分组报文从源主机发送到目的主机'].stem, '数据链路层负责将分组报文从源主机发送到目的主机。');
     assert.equal(saved['交换机不能对数据帧进行交换判断题'], undefined, '老括注后缀 key 应自动合并进干净规范 key');
     assert.equal(saved['交换机不能对数据帧进行交换'].candidates.length, 1, '合并后重复候选应自动去重成 1 条');
     assert.equal(env.api.repairLocalBank(), 0, '再次调用迁移函数应保持幂等无改动');

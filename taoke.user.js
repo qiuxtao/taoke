@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         桃课
 // @namespace    https://github.com/qiuxtao/taoke
-// @version      1.3.2
+// @version      1.3.3
 // @description  华为实习之全自动刷课助手：视频秒过(直跳结尾/静音/倍速)+课件/图文/文档秒过(直跳底部/快速翻页/点完成学习/等绿勾)+随堂测验与结课考试(单选/多选/判断/填空全自动,本地+私有云题库优先+OpenAI兼容模型兜底)+自动下一讲。
 // @author       qiuxtao
 // @updateURL    https://raw.githubusercontent.com/qiuxtao/taoke/main/taoke.user.js
@@ -268,10 +268,47 @@
       .replace(/返回|随堂测验|结课测试|[\(（]\s*(?:单选题|多选题|判断题|填空题)\s*[\)）]|单选题|多选题|判断题|填空题|已答[:：]?\s*\d+\s*\/\s*\d+|剩余时间[：:]\s*[\d:：]+|满分[：:]\s*\d+(?:\.\d+)?\s*分|及格[：:]\s*\d+(?:\.\d+)?\s*分|交卷|下一题|上一题|上一讲|下一讲|存疑|收藏|标记|第\s*\d+\s*\/\s*\d+\s*题|[A-Z][\.、．](?=\s)|请输入答案/g, ' ')
       .replace(/[<>＜＞]/g, ' ');
     // 循环剥除开头随机题号("12、"/"1.")与孤立前导标点("、"),保留 802.11 / 192.168.1.1 等数字正文
-    return s.replace(/\s+/g, ' ').trim().replace(/^\s*(?:\d{1,3}\s*(?:[、．]|\.(?!\d))\s*|[、．,，]+\s*)+/, '').slice(0, 600);
+    s = s.replace(/\s+/g, ' ').trim()
+      .replace(/^\s*(?:\d{1,3}\s*(?:[、．]|\.(?!\d))\s*|[、．,，]+\s*)+/, '')
+      .replace(/\s+([。？！；：，、])/g, '$1')
+      .replace(/_{2,}/g, '___')
+      // 方案A：剥除标点后的空括号；填空题剥除末尾冗余空括号；无标点槽位括号统一为全角（ ）（保留英文函数名如 encode()）
+      .replace(/([。？！.?!])\s*(?:（\s*）|\(\s*\))\s*$/, '$1')
+      .trim();
+    if (/___/.test(s)) {
+      s = s.replace(/\s*(?:（\s*）|\(\s+\))\s*$/, '').replace(/([\u4e00-\u9fa5])\s*\(\s*\)\s*$/, '$1');
+    } else {
+      s = s.replace(/\s*(?:（\s*）|\(\s+\))\s*$/, '（ ）').replace(/([\u4e00-\u9fa5])\s*\(\s*\)\s*$/, '$1（ ）');
+    }
+    return s.trim().slice(0, 600);
   }
   function cleanAnswerTexts(texts) {
     return (texts || []).map((t) => ('' + (t == null ? '' : t)).trim().slice(0, 500)).filter(Boolean);
+  }
+  function normalizeBankEntry(stem, qtype, texts, { requireStem = true } = {}) {
+    const cleanStem = cleanQuestionStem(stem) || ('' + (stem || '')).trim();
+    const sk = normStem(cleanStem);
+    if (requireStem && (!cleanStem || !sk)) return { ok: false };
+    const qt = normalizeQType(qtype);
+    let clean = cleanAnswerTexts(texts);
+    if (!clean.length) return { ok: false };
+    if (qt === '判断题') {
+      if (clean.length === 1) {
+        if (/^(?:正确|对|√)$/i.test(clean[0])) clean = ['正确'];
+        else if (/^(?:错误|错|×)$/i.test(clean[0])) clean = ['错误'];
+      }
+      if (clean.length !== 1 || (clean[0] !== '正确' && clean[0] !== '错误')) return { ok: false };
+    } else if (qt === '单选题') {
+      if (clean.length !== 1) return { ok: false };
+    } else if (qt === '多选题') {
+      if (clean.length < 2) return { ok: false };
+    } else if (qt === '填空题') {
+      const blanks = (cleanStem.match(/___/g) || []).length;
+      if (blanks > 0 && clean.length !== blanks) return { ok: false };
+    }
+    const sig = answerTextsSig(clean, qt);
+    if (!sig) return { ok: false };
+    return { ok: true, stem: cleanStem, sk, qtype: qt, texts: clean, sig };
   }
   function answerTextsSig(texts, qtype) {
     const parts = cleanAnswerTexts(texts).map((t) => normStem(t)).filter(Boolean);
@@ -336,13 +373,9 @@
     return cands.length ? cands[0].texts : null;
   }
   function knownSet(stem, qtype, texts) {
-    const cleanStem = cleanQuestionStem(stem) || ('' + (stem || '')).trim();
-    const sk = normStem(cleanStem);
-    const clean = cleanAnswerTexts(texts);
-    if (!sk || !clean.length) return false;
-    const qt = normalizeQType(qtype);
-    const sig = answerTextsSig(clean, qt);
-    if (!sig) return false;
+    const normEntry = normalizeBankEntry(stem, qtype, texts);
+    if (!normEntry.ok) return false;
+    const { stem: cleanStem, sk, qtype: qt, texts: clean, sig } = normEntry;
     const now = Date.now();
     STATE.correctByStem = STATE.correctByStem || {};
     const memCands = unpackKnownEntry(STATE.correctByStem[sk]);
@@ -393,14 +426,17 @@
       const merged = [];
       const seen = new Set();
       const pushCand = (c) => {
-        const k = (c.qtype || '') + '|' + c.sig;
-        if (!c.sig || seen.has(k)) return;
+        const chk = normalizeBankEntry(cleanedStem || '', c.qtype || (entry && entry.qtype) || '', c.texts, { requireStem: false });
+        if (!chk.ok) { changed = true; return; }
+        if (chk.qtype !== (c.qtype || '') || chk.texts.length !== c.texts.length || chk.texts.some((v, idx) => v !== c.texts[idx])) changed = true;
+        const k = chk.qtype + '|' + chk.sig;
+        if (seen.has(k)) { changed = true; return; }
         seen.add(k);
-        merged.push(c);
+        merged.push({ qtype: chk.qtype, texts: chk.texts, sig: chk.sig, ts: c.ts || 0 });
       };
       unpackKnownEntry(prev).forEach(pushCand);
       cands.forEach(pushCand);
-      if (!merged.length) return;
+      if (!merged.length) { changed = true; return; }
       const latest = merged[merged.length - 1];
       const prevStem = prev && !Array.isArray(prev) && prev.stem ? prev.stem : '';
       const finalStem = (cleanedStem || prevStem || '').slice(0, 600);
@@ -449,15 +485,13 @@
     let deduped = 0;
     (items || []).forEach((it) => {
       if (!it || !it.stem) return;
-      const cleanStem = cleanQuestionStem(it.stem) || ('' + it.stem).trim();
-      const qt = normalizeQType(it.qtype || '');
-      const clean = cleanAnswerTexts(it.texts);
-      if (!cleanStem || !clean.length) return;
-      const k = syncItemKey(base, cleanStem, qt, clean);
+      const normEntry = normalizeBankEntry(it.stem, it.qtype || '', it.texts);
+      if (!normEntry.ok) return;
+      const k = syncItemKey(base, normEntry.stem, normEntry.qtype, normEntry.texts);
       if (!k) return;
       if (seen.has(k) || SYNCED_BANK[k]) { deduped++; return; }
       seen.add(k);
-      pending.push({ stem: cleanStem.slice(0, 1000), qtype: qt, texts: clean, _syncKey: k });
+      pending.push({ stem: normEntry.stem.slice(0, 1000), qtype: normEntry.qtype, texts: normEntry.texts, _syncKey: k });
     });
     return { pending, deduped };
   }
@@ -2330,12 +2364,12 @@
           if (texts.length !== rawIds.length) return;
         }
       }
-      const sig = answerTextsSig(texts, qtype);
-      if (!sig) return;
-      const dedupKey = `${normStem(stem)}|${qtype}|${sig}`;
+      const normEntry = normalizeBankEntry(stem, qtype, texts);
+      if (!normEntry.ok) return;
+      const dedupKey = `${normEntry.sk}|${normEntry.qtype}|${normEntry.sig}`;
       if (seen.has(dedupKey)) return;
       seen.add(dedupKey);
-      items.push({ stem, qtype, texts });
+      items.push({ stem: normEntry.stem, qtype: normEntry.qtype, texts: normEntry.texts });
     });
     return { skipped: false, items };
   }
@@ -2936,7 +2970,7 @@
     if (panel) return; injectCSS();
     panel = document.createElement('div'); panel.id = 'sxz-panel';
     panel.innerHTML = `
-      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.2'}</i></div></div>
+      <div id="sxz-head"><div class="brand"><div class="badge" style="background:rgba(15,123,108,.1);border:1px solid rgba(15,123,108,.25);"><img src="https://status.qiuxiaotao.com/favicon.ico" class="taoke-brand-icon" style="width:24px;height:24px;border-radius:4px;object-fit:contain;" alt="" /></div><div class="titles"><b>桃课</b><i>v${(typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '1.3.3'}</i></div></div>
         <div class="tools"><div class="ic" id="sxz-minz" title="收起">${ic('min', 18)}</div></div></div>
       <div id="sxz-body">
         <div id="sxz-banner">${ic('key', 15)}<span>未配置 API Key,点此配置 API Key 与 Base URL</span></div>
